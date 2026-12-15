@@ -404,6 +404,21 @@ private fun MainScreen() {
         }
     }
 
+    fun sendSeek(seconds: Int) {
+        try {
+            ctx.startService(
+                Intent(ctx, CastService::class.java)
+                    .setAction(CastService.ACTION_SEEK)
+                    .putExtra(CastService.EXTRA_SEEK_POS, seconds.coerceAtLeast(0))
+            )
+            val dur = TvController.timeToSeconds(CastState.state.value.duration)
+            val t = if (dur > 2) seconds.coerceIn(0, dur - 2) else seconds.coerceAtLeast(0)
+            val tStr = String.format("%d:%02d:%02d", t / 3600, (t % 3600) / 60, t % 60)
+            CastState.update { it.copy(position = tStr) }
+        } catch (_: Exception) {
+        }
+    }
+
     fun showPinFor(tv: TvDevice) {
         if (CastState.state.value.remoteBusy) return
         scope.launch {
@@ -746,7 +761,7 @@ private fun MainScreen() {
                     val pkg = runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "?"
                     val tvInfo = currentTv?.let { "${it.name} (${it.ip})" } ?: "не найден"
                     diagText = buildString {
-                        appendLine("Limpaq $pkg")
+                        appendLine("Tasqua $pkg")
                         appendLine("ТВ: $tvInfo")
                         appendLine("Состояние: ${CastState.state.value.playback}, ${CastState.state.value.position}/${CastState.state.value.duration}")
                         appendLine("Громкость: ${CastState.state.value.volume}, mute=${CastState.state.value.muted}")
@@ -786,7 +801,8 @@ private fun MainScreen() {
                     },
                     onPause = { sendAction(CastService.ACTION_PAUSE) },
                     onResume = { resumeLast() },
-                    onStop = { sendAction(CastService.ACTION_STOP) }
+                    onStop = { sendAction(CastService.ACTION_STOP) },
+                    onSeek = { seconds -> sendSeek(seconds) }
                 )
             }
 
@@ -1042,7 +1058,7 @@ private fun MainScreen() {
     if (showOnboarding) {
         AlertDialog(
             onDismissRequest = { },
-            title = { Text("Добро пожаловать в Limpaq", fontSize = 20.sp, fontWeight = FontWeight.Bold) },
+            title = { Text("Добро пожаловать в Tasqua", fontSize = 20.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("1. Подключите телефон и телевизор к одной Wi-Fi сети (или к хотспоту телефона).", fontSize = 15.sp, lineHeight = 21.sp)
@@ -1070,7 +1086,7 @@ private fun MainScreen() {
             confirmButton = {
                 TextButton(onClick = {
                     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText("Limpaq diagnostics", diagText))
+                    cm?.setPrimaryClip(ClipData.newPlainText("Tasqua diagnostics", diagText))
                     Toast.makeText(ctx, "Скопировано", Toast.LENGTH_SHORT).show()
                 }) { Text("Скопировать", fontSize = 16.sp) }
             },
@@ -1458,8 +1474,12 @@ private fun PlaybackCard(
     onToggleFavorite: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
-    onStop: () -> Unit
+    onStop: () -> Unit,
+    onSeek: (Int) -> Unit
 ) {
+    var seekDrag by remember { mutableStateOf<Float?>(null) }
+    val posSec = TvController.timeToSeconds(state.position)
+    val durSec = TvController.timeToSeconds(state.duration)
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
@@ -1507,13 +1527,44 @@ private fun PlaybackCard(
                 Text(statusText, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = statusColor)
             }
             if (state.position.isNotBlank() && state.position != "?") {
-                Text(
-                    if (state.duration.isNotBlank() && state.duration != "?") "${state.position} / ${state.duration}"
-                    else state.position,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextDark
-                )
+                val shownSec = (seekDrag ?: posSec.toFloat()).roundToInt()
+                val shownStr = String.format("%d:%02d:%02d", shownSec / 3600, (shownSec % 3600) / 60, shownSec % 60)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (state.duration.isNotBlank() && state.duration != "?") "$shownStr / ${state.duration}"
+                        else shownStr,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextDark,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = { onSeek((posSec - 10).coerceAtLeast(0)) },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                    ) { Text("−10 с", fontSize = 13.sp, color = Primary, maxLines = 1) }
+                    TextButton(
+                        onClick = { onSeek(if (durSec > 2) (posSec + 10).coerceAtMost(durSec - 2) else posSec + 10) },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                    ) { Text("+10 с", fontSize = 13.sp, color = Primary, maxLines = 1) }
+                }
+                if (durSec > 2) {
+                    Slider(
+                        value = (seekDrag ?: posSec.toFloat()).coerceIn(0f, durSec.toFloat()),
+                        onValueChange = { seekDrag = it },
+                        onValueChangeFinished = {
+                            val target = (seekDrag ?: posSec.toFloat()).roundToInt()
+                            seekDrag = null
+                            onSeek(target)
+                        },
+                        valueRange = 0f..durSec.toFloat(),
+                        modifier = Modifier.fillMaxWidth().height(30.dp),
+                        colors = SliderDefaults.colors(
+                            thumbColor = Primary,
+                            activeTrackColor = Primary,
+                            inactiveTrackColor = PrimarySoft
+                        )
+                    )
+                }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (state.playback == PlaybackStatus.PLAYING) {

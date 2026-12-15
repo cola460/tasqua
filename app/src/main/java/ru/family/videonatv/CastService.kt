@@ -34,7 +34,9 @@ class CastService : Service() {
         const val ACTION_PAUSE = "ru.family.videonatv.PAUSE"
         const val ACTION_RESUME = "ru.family.videonatv.RESUME"
         const val ACTION_STOP = "ru.family.videonatv.STOP"
+        const val ACTION_SEEK = "ru.family.videonatv.SEEK"
         const val EXTRA_LINK = "link"
+        const val EXTRA_SEEK_POS = "seek_pos"
 
         private const val CHANNEL_ID = "cast_playback"
         private const val NOTIF_ID = 1001
@@ -84,6 +86,10 @@ class CastService : Service() {
             ACTION_PAUSE -> scope.launch { mutex.withLock { handlePause() } }
             ACTION_RESUME -> scope.launch { mutex.withLock { handleResume() } }
             ACTION_STOP -> scope.launch { mutex.withLock { handleStop() } }
+            ACTION_SEEK -> {
+                val pos = intent.getIntExtra(EXTRA_SEEK_POS, 0)
+                scope.launch { mutex.withLock { handleSeek(pos) } }
+            }
         }
         return START_NOT_STICKY
     }
@@ -116,7 +122,7 @@ class CastService : Service() {
         )
         val b = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_tv)
-            .setContentTitle("Видео на ТВ")
+            .setContentTitle("Tasqua")
             .setContentText(text)
             .setContentIntent(open)
             .setOngoing(true)
@@ -557,6 +563,30 @@ class CastService : Service() {
                     busy = false,
                     error = if (e is UserException) e.message ?: "Ошибка" else "Не удалось продолжить показ."
                 )
+            }
+        }
+    }
+
+    private suspend fun handleSeek(seconds: Int) {
+        try {
+            val tv = currentTv ?: discoverWithRetry(2)
+                ?: throw UserException("Телевизор не найден.")
+            currentTv = tv
+            val cur = CastState.state.value
+            val durSec = TvController.timeToSeconds(cur.duration)
+            val target = if (durSec > 2) seconds.coerceIn(0, durSec - 2) else seconds.coerceAtLeast(0)
+            val t = target / 3600
+            val m = (target % 3600) / 60
+            val sec = target % 60
+            val tStr = String.format("%d:%02d:%02d", t, m, sec)
+            TvController.seek(tv.controlUrl, tStr)
+            lastSaveAt = 0L
+            saveProgress(tStr, cur.duration, force = true)
+            CastState.update { it.copy(position = tStr, error = "", info = "") }
+            Diagnostics.log("seek to $tStr")
+        } catch (e: Exception) {
+            CastState.update {
+                it.copy(error = if (e is UserException) e.message ?: "Ошибка" else "Не удалось перемотать.")
             }
         }
     }
