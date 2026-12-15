@@ -16,7 +16,7 @@
 
 ## Иконки
 
-Варианты с таксой в стиле CarbSnap: `docs/icons/preview.html` (в приложении пока стоит вариант 1 — Aurora Dachshund).
+Варианты с таксой в стиле CarbSnap: `docs/icons/preview.html` (в приложении выбрана вариант 2 — Hot-Dog Dachshund).
 
 ## Скриншоты
 
