@@ -745,7 +745,7 @@ private fun RemoteCard(
                     )
                 ) {
                     Text(
-                        if (state.remoteBusy) "Подождите…" else if (hasIr) "Вкл / Выкл (ИК)"
+                        if (state.remoteBusy) "Подождите…" else if (hasIr) "Вкл / Выкл"
                         else if (tvFound) "Выключить ТВ" else "Включить ТВ",
                         fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false
                     )
