@@ -1,0 +1,1104 @@
+package ru.family.videonatv
+
+import android.Manifest
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Build
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import kotlin.math.roundToInt
+
+private var darkPalette by mutableStateOf(false)
+private val BgColor: Color get() = if (darkPalette) Color(0xFF0B0F1A) else Color(0xFFF7F8FC)
+private val CardBg: Color get() = if (darkPalette) Color(0xFF1A2030) else Color.White
+private val FieldBg: Color get() = if (darkPalette) Color(0xFF232B3D) else Color(0xFFF9FAFB)
+private val ErrorBg: Color get() = if (darkPalette) Color(0xFF3A1D22) else Color(0xFFFFECEC)
+private val Primary: Color get() = if (darkPalette) Color(0xFF7FA5FF) else Color(0xFF1F5EFF)
+private val PrimarySoft: Color get() = if (darkPalette) Color(0xFF3A4F85) else Color(0xFFAFC4FF)
+private val Success: Color get() = if (darkPalette) Color(0xFF4CCB7A) else Color(0xFF18873C)
+private val Warn: Color get() = if (darkPalette) Color(0xFFE0A040) else Color(0xFFB86B00)
+private val Err: Color get() = if (darkPalette) Color(0xFFFF7B7B) else Color(0xFFC62828)
+private val TextDark: Color get() = if (darkPalette) Color(0xFFE8ECF5) else Color(0xFF172033)
+private val TextMuted: Color get() = if (darkPalette) Color(0xFF9AA6BE) else Color(0xFF667085)
+private val BorderColor: Color get() = if (darkPalette) Color(0xFF3A4560) else Color(0xFFD0D5DD)
+
+private enum class InputMode { SEARCH, LINK }
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        darkPalette = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        setContent {
+            val scheme = if (darkPalette) darkColorScheme(
+                primary = Primary, background = BgColor, surface = CardBg, onSurface = TextDark, error = Err
+            ) else lightColorScheme(
+                primary = Primary, background = BgColor, surface = CardBg, onSurface = TextDark, error = Err
+            )
+            MaterialTheme(colorScheme = scheme) {
+                MainScreen()
+            }
+        }
+    }
+}
+
+private fun readClipboard(ctx: Context): String {
+    return try {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
+        val clip = cm.primaryClip ?: return ""
+        if (clip.itemCount == 0) return ""
+        clip.getItemAt(0).coerceToText(ctx)?.toString()?.trim().orEmpty()
+    } catch (_: Exception) {
+        ""
+    }
+}
+
+private fun formatTime(sec: Int): String {
+    if (sec <= 0) return ""
+    val h = sec / 3600
+    val m = (sec % 3600) / 60
+    val s = sec % 60
+    return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%d:%02d", m, s)
+}
+
+@Composable
+private fun MainScreen() {
+    val ctx = LocalContext.current
+    val prefs = remember { ctx.getSharedPreferences("tvcast", Context.MODE_PRIVATE) }
+    val state by CastState.state.collectAsState()
+    val scope = rememberCoroutineScope()
+    val keyboard = LocalSoftwareKeyboardController.current
+
+    var link by rememberSaveable { mutableStateOf(prefs.getString("last_link", "") ?: "") }
+    var query by rememberSaveable { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<VkSearchResult>>(emptyList()) }
+    var searchBusy by remember { mutableStateOf(false) }
+    var searchError by remember { mutableStateOf("") }
+    var searchDone by remember { mutableStateOf(false) }
+    var localError by remember { mutableStateOf("") }
+    var currentTv by remember { mutableStateOf<TvDevice?>(null) }
+    var showPinDialog by remember { mutableStateOf(false) }
+    var pinValue by remember { mutableStateOf("") }
+    var pinError by remember { mutableStateOf("") }
+    var pairingBusy by remember { mutableStateOf(false) }
+    val hasIr = remember { IrRemote.hasEmitter(ctx) }
+
+    val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var resumed by remember { mutableStateOf(true) }
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            resumed = event == Lifecycle.Event.ON_RESUME
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (CastState.state.value.playback == PlaybackStatus.IDLE && CastState.state.value.title.isBlank()) {
+            val lt = prefs.getString("last_title", "") ?: ""
+            val lp = prefs.getString("last_pos", "") ?: ""
+            val ld = prefs.getString("last_dur", "") ?: ""
+            if (lt.isNotBlank()) {
+                CastState.update {
+                    it.copy(
+                        title = lt, position = lp, duration = ld,
+                        playback = PlaybackStatus.STOPPED, info = "Последний просмотр"
+                    )
+                }
+            }
+        }
+        while (true) {
+            if (!resumed) {
+                delay(1000)
+                continue
+            }
+            val known = currentTv
+            if (known != null) {
+                val vol = withContext(Dispatchers.IO) {
+                    runCatching { TvController.getVolume(known.renderingUrl) }.getOrNull()
+                }
+                if (vol != null) {
+                    val mute = withContext(Dispatchers.IO) {
+                        runCatching { TvController.getMute(known.renderingUrl) }.getOrNull()
+                    }
+                    CastState.update {
+                        it.copy(
+                            tvStatus = TvStatus.FOUND, tvName = known.name, tvIp = known.ip,
+                            volume = vol, muted = mute ?: it.muted
+                        )
+                    }
+                    delay(9000)
+                    continue
+                } else {
+                    currentTv = null
+                }
+            }
+            val tv = withContext(Dispatchers.IO) {
+                runCatching { TvController.discover(ctx, 1500) }.getOrNull()
+            }
+            currentTv = tv
+            if (tv != null) {
+                prefs.edit().putString("last_tv_ip", tv.ip).putString("last_tv_name", tv.name).apply()
+                val vol = withContext(Dispatchers.IO) {
+                    runCatching { TvController.getVolume(tv.renderingUrl) }.getOrNull()
+                }
+                val mute = withContext(Dispatchers.IO) {
+                    runCatching { TvController.getMute(tv.renderingUrl) }.getOrNull()
+                }
+                CastState.update {
+                    it.copy(
+                        tvStatus = TvStatus.FOUND, tvName = tv.name, tvIp = tv.ip,
+                        volume = vol, muted = mute ?: it.muted
+                    )
+                }
+                delay(7000)
+            } else {
+                CastState.update { it.copy(tvStatus = TvStatus.NOT_FOUND, volume = null) }
+                delay(8000)
+            }
+        }
+    }
+
+    fun pasteFromClipboard() {
+        val txt = readClipboard(ctx)
+        if (txt.isBlank()) {
+            Toast.makeText(ctx, "Буфер обмена пуст", Toast.LENGTH_SHORT).show()
+        } else {
+            link = txt
+            localError = ""
+            CastState.update { it.copy(error = "") }
+        }
+    }
+
+    fun startCast(target: String) {
+        val cleaned = target.trim()
+        if (VkResolver.extractVideoId(cleaned) == null) {
+            localError = "Это не похоже на ссылку на видео ВКонтакте. Скопируйте ссылку на видео и нажмите «Вставить»."
+            return
+        }
+        localError = ""
+        searchError = ""
+        CastState.update {
+            it.copy(
+                link = cleaned, busy = true, playback = PlaybackStatus.PREPARING,
+                error = "", info = "Готовлю видео…", title = "", position = "", duration = ""
+            )
+        }
+        try {
+            val i = Intent(ctx, CastService::class.java)
+                .setAction(CastService.ACTION_PLAY)
+                .putExtra(CastService.EXTRA_LINK, cleaned)
+            ContextCompat.startForegroundService(ctx, i)
+        } catch (e: Exception) {
+            CastState.update {
+                it.copy(
+                    busy = false, playback = PlaybackStatus.IDLE,
+                    error = "Не удалось запустить трансляцию: ${e.message ?: "ошибка"}"
+                )
+            }
+        }
+    }
+
+    fun runSearch() {
+        val q = query.trim()
+        if (q.isBlank()) {
+            searchError = "Введите название фильма."
+            return
+        }
+        keyboard?.hide()
+        searchBusy = true
+        searchError = ""
+        searchDone = false
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { VkSearch.search(q) }
+            }
+            searchBusy = false
+            searchDone = true
+            res.onSuccess { list ->
+                results = list
+                if (list.isEmpty()) {
+                    searchError = "Ничего не найдено. Попробуйте написать название по-другому."
+                }
+            }.onFailure { e ->
+                results = emptyList()
+                searchError = if (e is UserException) (e.message ?: "Ошибка поиска")
+                else "Не удалось выполнить поиск: ${e.message ?: "ошибка"}"
+            }
+        }
+    }
+
+    fun sendAction(action: String) {
+        try {
+            ctx.startService(Intent(ctx, CastService::class.java).setAction(action))
+        } catch (_: Exception) {
+        }
+    }
+
+    fun showPinFor(tv: TvDevice) {
+        if (CastState.state.value.remoteBusy) return
+        scope.launch {
+            CastState.update { it.copy(remoteBusy = true, error = "") }
+            withContext(Dispatchers.IO) { runCatching { SamsungRemote.showPinPage(tv.ip) } }
+            CastState.update { it.copy(remoteBusy = false) }
+            pinValue = ""
+            pinError = ""
+            pairingBusy = false
+            showPinDialog = true
+        }
+    }
+
+    fun requestPowerOff(tv: TvDevice, token: String) {
+        scope.launch {
+            CastState.update { it.copy(remoteBusy = true, error = "") }
+            val res = withContext(Dispatchers.IO) {
+                runCatching { SamsungRemote.sendKey(tv.ip, token, "KEY_POWEROFF") }
+            }
+            if (res.isSuccess) {
+                if (CastState.state.value.playback != PlaybackStatus.IDLE) sendAction(CastService.ACTION_STOP)
+                currentTv = null
+                CastState.update {
+                    it.copy(
+                        remoteBusy = false, tvStatus = TvStatus.NOT_FOUND, volume = null,
+                        playback = PlaybackStatus.IDLE, title = "", position = "", duration = "",
+                        info = "Телевизор выключается…"
+                    )
+                }
+            } else {
+                prefs.edit().remove("samsung_token").apply()
+                CastState.update { it.copy(remoteBusy = false) }
+                showPinFor(tv)
+            }
+        }
+    }
+
+    fun confirmPairing(tv: TvDevice, pin: String) {
+        pairingBusy = true
+        pinError = ""
+        scope.launch {
+            val tokenRes = withContext(Dispatchers.IO) {
+                runCatching { SamsungRemote.pair(tv.ip, pin) }
+            }
+            if (tokenRes.isSuccess) {
+                val token = tokenRes.getOrThrow()
+                prefs.edit().putString("samsung_token", token).apply()
+                val offRes = withContext(Dispatchers.IO) {
+                    runCatching { SamsungRemote.sendKey(tv.ip, token, "KEY_POWEROFF") }
+                }
+                if (offRes.isSuccess) {
+                    if (CastState.state.value.playback != PlaybackStatus.IDLE) sendAction(CastService.ACTION_STOP)
+                    currentTv = null
+                    showPinDialog = false
+                    pairingBusy = false
+                    CastState.update {
+                        it.copy(
+                            tvStatus = TvStatus.NOT_FOUND, volume = null, playback = PlaybackStatus.IDLE,
+                            title = "", position = "", duration = "", error = "", info = "Телевизор выключается…"
+                        )
+                    }
+                } else {
+                    pairingBusy = false
+                    pinError = "Подключились, но выключить не удалось. Нажмите «Подключить» ещё раз."
+                }
+            } else {
+                pairingBusy = false
+                val e = tokenRes.exceptionOrNull()
+                pinError = (e as? UserException)?.message ?: "Не удалось подключиться: ${e?.message ?: "ошибка"}"
+            }
+        }
+    }
+
+    fun powerAction() {
+        if (CastState.state.value.remoteBusy) return
+        if (IrRemote.hasEmitter(ctx)) {
+            scope.launch {
+                CastState.update { it.copy(remoteBusy = true, error = "", info = "") }
+                val res = withContext(Dispatchers.IO) { runCatching { IrRemote.togglePower(ctx) } }
+                if (res.isSuccess) {
+                    CastState.update {
+                        it.copy(remoteBusy = false, info = "ИК-сигнал отправлен. Направьте телефон на телевизор.")
+                    }
+                } else {
+                    val e = res.exceptionOrNull()
+                    CastState.update {
+                        it.copy(
+                            remoteBusy = false, info = "",
+                            error = (e as? UserException)?.message
+                                ?: "Не удалось отправить ИК-сигнал: ${e?.message ?: "ошибка"}"
+                        )
+                    }
+                }
+            }
+            return
+        }
+        // Fallback for phones without an IR emitter: Samsung Wi-Fi remote / Wake-on-LAN
+        val tv = currentTv
+        if (tv != null) {
+            val token = prefs.getString("samsung_token", "") ?: ""
+            if (token.isBlank()) showPinFor(tv) else requestPowerOff(tv, token)
+        } else {
+            val ip = prefs.getString("last_tv_ip", "") ?: ""
+            val mac = SamsungRemote.findMac(ip, ctx)
+            scope.launch {
+                CastState.update { it.copy(remoteBusy = true, error = "", info = "Отправляю сигнал включения…") }
+                withContext(Dispatchers.IO) { runCatching { SamsungRemote.wakeOnLan(ip, mac) } }
+                delay(1200)
+                CastState.update {
+                    it.copy(
+                        remoteBusy = false,
+                        info = "Сигнал включения отправлен. Если телевизор не включился — включите его пультом."
+                    )
+                }
+            }
+        }
+    }
+
+    fun changeVolume(v: Int) {
+        val tv = currentTv
+        if (tv == null || tv.renderingUrl.isBlank()) {
+            CastState.update { it.copy(error = "Телевизор не найден — громкость недоступна.") }
+            return
+        }
+        val nv = v.coerceIn(0, 100)
+        CastState.update { it.copy(volume = nv, error = "") }
+        scope.launch {
+            val err = withContext(Dispatchers.IO) {
+                runCatching { TvController.setVolume(tv.renderingUrl, nv) }.exceptionOrNull()
+            }
+            if (err != null) CastState.update { it.copy(error = "Не удалось изменить громкость.") }
+        }
+    }
+
+    fun toggleMute() {
+        val tv = currentTv
+        if (tv == null || tv.renderingUrl.isBlank()) {
+            CastState.update { it.copy(error = "Телевизор не найден — звук недоступен.") }
+            return
+        }
+        val nm = !CastState.state.value.muted
+        CastState.update { it.copy(muted = nm, error = "") }
+        scope.launch {
+            val err = withContext(Dispatchers.IO) {
+                runCatching { TvController.setMute(tv.renderingUrl, nm) }.exceptionOrNull()
+            }
+            if (err != null) CastState.update { it.copy(error = "Не удалось переключить звук.") }
+        }
+    }
+
+    val active = state.playback == PlaybackStatus.PLAYING ||
+        state.playback == PlaybackStatus.PAUSED ||
+        state.playback == PlaybackStatus.STOPPED
+    val error = searchError.ifBlank { state.error.ifBlank { localError } }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        LimpaqBackground(modifier = Modifier.fillMaxSize())
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            TvStatusCard(state)
+
+            RemoteCard(
+                state = state,
+                hasIr = hasIr,
+                onPower = { powerAction() },
+                onMute = { toggleMute() },
+                onVolumeSet = { v -> changeVolume(v) }
+            )
+
+            if (state.busy && state.info.isNotBlank()) {
+                Text(
+                    state.info,
+                    color = TextMuted,
+                    fontSize = 15.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            if (active) {
+                PlaybackCard(
+                    state = state,
+                    onPause = { sendAction(CastService.ACTION_PAUSE) },
+                    onResume = {
+                        if (!CastState.state.value.serviceRunning) {
+                            val lastId = prefs.getString("last_video_id", "") ?: ""
+                            if (lastId.isNotBlank()) startCast(lastId) else sendAction(CastService.ACTION_RESUME)
+                        } else sendAction(CastService.ACTION_RESUME)
+                    },
+                    onStop = { sendAction(CastService.ACTION_STOP) }
+                )
+            }
+
+            if (true) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = CardBg),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text("Название фильма", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TextDark)
+                        OutlinedTextField(
+                            value = query,
+                            onValueChange = {
+                                query = it
+                                searchError = ""
+                                if (state.error.isNotBlank()) CastState.update { s -> s.copy(error = "") }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("Например: Социальная сеть", color = TextMuted, fontSize = 16.sp) },
+                            textStyle = TextStyle(fontSize = 16.sp, color = TextDark),
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = { runSearch() }),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = Primary,
+                                unfocusedBorderColor = BorderColor,
+                                focusedContainerColor = FieldBg,
+                                unfocusedContainerColor = FieldBg
+                            )
+                        )
+                        Button(
+                            onClick = { runSearch() },
+                            enabled = !searchBusy && !state.busy,
+                            modifier = Modifier.fillMaxWidth().height(58.dp),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Primary, contentColor = Color.White,
+                                disabledContainerColor = PrimarySoft, disabledContentColor = Color.White
+                            )
+                        ) {
+                            if (searchBusy) {
+                                CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(22.dp))
+                                Spacer(Modifier.width(12.dp))
+                                Text("Ищу…", fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                            } else {
+                                Text("Найти фильм", fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+
+                if (error.isNotBlank()) {
+                    ErrorBox(error)
+                }
+
+                if (results.isNotEmpty() && !searchBusy) {
+                    Text(
+                        "Найдено: ${results.size}. Нажмите на фильм, чтобы включить его на телевизоре.",
+                        color = TextMuted, fontSize = 14.sp, lineHeight = 19.sp
+                    )
+                    results.take(16).forEach { r ->
+                        SearchResultCard(result = r, enabled = !state.busy) {
+                            startCast(r.videoId)
+                        }
+                    }
+                } else if (searchDone && results.isEmpty() && searchError.isBlank()) {
+                    ErrorBox("Ничего не найдено. Попробуйте изменить название.")
+                }
+            }
+
+            if (!state.busy && state.info.isNotBlank() && state.playback == PlaybackStatus.IDLE) {
+                Text(
+                    state.info,
+                    color = TextMuted,
+                    fontSize = 15.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+
+    if (showPinDialog) {
+        val tv = currentTv
+        AlertDialog(
+            onDismissRequest = {
+                if (!pairingBusy) {
+                    showPinDialog = false
+                    tv?.let { t ->
+                        scope.launch { withContext(Dispatchers.IO) { runCatching { SamsungRemote.closePinPage(t.ip) } } }
+                    }
+                }
+            },
+            title = { Text("Подключение к телевизору", fontSize = 20.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "На экране телевизора показан PIN из 4 цифр. Введите его здесь — это нужно один раз для кнопки питания.",
+                        fontSize = 15.sp, lineHeight = 21.sp
+                    )
+                    OutlinedTextField(
+                        value = pinValue,
+                        onValueChange = { pinValue = it.filter { c -> c.isDigit() }.take(4); pinError = "" },
+                        singleLine = true,
+                        label = { Text("PIN") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (pinError.isNotBlank()) {
+                        Text(pinError, color = Err, fontSize = 14.sp, lineHeight = 19.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { if (tv != null && pinValue.length == 4) confirmPairing(tv, pinValue) },
+                    enabled = tv != null && pinValue.length == 4 && !pairingBusy
+                ) {
+                    Text(if (pairingBusy) "Подключаю…" else "Подключить", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        if (!pairingBusy) {
+                            showPinDialog = false
+                            tv?.let { t ->
+                                scope.launch { withContext(Dispatchers.IO) { runCatching { SamsungRemote.closePinPage(t.ip) } } }
+                            }
+                        }
+                    },
+                    enabled = !pairingBusy
+                ) {
+                    Text("Отмена", fontSize = 16.sp)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun RemoteCard(
+    state: CastUiState,
+    hasIr: Boolean,
+    onPower: () -> Unit,
+    onMute: () -> Unit,
+    onVolumeSet: (Int) -> Unit
+) {
+    var dragging by remember { mutableStateOf<Float?>(null) }
+    val vol = state.volume
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = CardBg),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(11.dp)
+        ) {
+            Text("Пульт телевизора", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextDark)
+            Text(
+                if (hasIr) "Питание — по ИК (направьте телефон на ТВ), громкость — по Wi-Fi."
+                else "ИК нет — питание по Wi-Fi (выключение с PIN, включение по Wake-on-LAN).",
+                fontSize = 13.sp, lineHeight = 18.sp, color = TextMuted
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                val tvFound = state.tvStatus == TvStatus.FOUND ||
+                    state.playback == PlaybackStatus.PLAYING || state.playback == PlaybackStatus.PAUSED
+                Button(
+                    onClick = onPower,
+                    enabled = !state.remoteBusy,
+                    modifier = Modifier.weight(1f).height(56.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF2B3445),
+                        contentColor = Color.White,
+                        disabledContainerColor = Color(0xFF8A94A6),
+                        disabledContentColor = Color.White
+                    )
+                ) {
+                    Text(
+                        if (state.remoteBusy) "Подождите…" else if (hasIr) "Вкл / Выкл (ИК)"
+                        else if (tvFound) "Выключить ТВ" else "Включить ТВ",
+                        fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false
+                    )
+                }
+                OutlinedButton(
+                    onClick = onMute,
+                    enabled = vol != null,
+                    modifier = Modifier.weight(1f).height(56.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp)
+                ) {
+                    Text(
+                        if (state.muted) "Включить звук" else "Без звука",
+                        fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TextDark, maxLines = 1
+                    )
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Громкость",
+                    fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextMuted,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    if (state.muted) "выкл" else (vol?.toString() ?: "--"),
+                    fontSize = 19.sp, fontWeight = FontWeight.Bold, color = TextDark
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { if (vol != null) onVolumeSet(vol - 1) },
+                    enabled = vol != null,
+                    modifier = Modifier.width(52.dp).height(52.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    Text("−", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = TextDark)
+                }
+                if (vol != null) {
+                    Slider(
+                        value = dragging ?: vol.toFloat(),
+                        onValueChange = { dragging = it },
+                        onValueChangeFinished = {
+                            val target = (dragging ?: vol.toFloat()).roundToInt()
+                            dragging = null
+                            onVolumeSet(target)
+                        },
+                        valueRange = 0f..100f,
+                        modifier = Modifier.weight(1f),
+                        colors = SliderDefaults.colors(
+                            thumbColor = Primary,
+                            activeTrackColor = Primary,
+                            inactiveTrackColor = PrimarySoft
+                        )
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier.weight(1f).height(48.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("Телевизор не найден", fontSize = 13.sp, color = TextMuted)
+                    }
+                }
+                OutlinedButton(
+                    onClick = { if (vol != null) onVolumeSet(vol + 1) },
+                    enabled = vol != null,
+                    modifier = Modifier.width(52.dp).height(52.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    Text("+", fontSize = 23.sp, fontWeight = FontWeight.Bold, color = TextDark)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModeButton(text: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    if (selected) {
+        Button(
+            onClick = onClick,
+            modifier = modifier.height(50.dp),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Primary, contentColor = Color.White),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp)
+        ) {
+            Text(text, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        }
+    } else {
+        OutlinedButton(
+            onClick = onClick,
+            modifier = modifier.height(50.dp),
+            shape = RoundedCornerShape(14.dp),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp)
+        ) {
+            Text(text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextDark, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun ErrorBox(text: String) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = ErrorBg)
+    ) {
+        Text(
+            text,
+            color = Err,
+            fontSize = 16.sp,
+            lineHeight = 22.sp,
+            modifier = Modifier.padding(14.dp)
+        )
+    }
+}
+
+@Composable
+private fun NetworkThumb(url: String) {
+    var bmp by remember(url) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(url) {
+        if (url.isNotBlank()) {
+            bmp = withContext(Dispatchers.IO) {
+                runCatching {
+                    val req = Request.Builder().url(url)
+                        .header("User-Agent", "Mozilla/5.0")
+                        .build()
+                    Net.client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        val bytes = resp.body?.bytes() ?: return@use null
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    }
+                }.getOrNull()
+            }
+        }
+    }
+    Box(
+        modifier = Modifier
+            .width(112.dp)
+            .height(70.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF1B2438)),
+        contentAlignment = Alignment.Center
+    ) {
+        val b = bmp
+        if (b != null) {
+            Image(
+                bitmap = b.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Text("▶", color = Color.White, fontSize = 22.sp)
+        }
+    }
+}
+
+@Composable
+private fun SearchResultCard(result: VkSearchResult, enabled: Boolean, onClick: () -> Unit) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = CardBg),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            NetworkThumb(result.thumbUrl)
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    result.title,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextDark,
+                    lineHeight = 21.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val meta = buildList {
+                    val t = formatTime(result.durationSeconds)
+                    if (t.isNotBlank()) add(t)
+                    if (result.quality.isNotBlank()) add(result.quality)
+                }.joinToString(" · ")
+                if (meta.isNotBlank()) {
+                    Text(meta, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = Primary)
+                }
+                if (result.owner.isNotBlank()) {
+                    Text(
+                        result.owner,
+                        fontSize = 13.sp,
+                        color = TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LimpaqBackground(modifier: Modifier = Modifier) {
+    val dark = darkPalette
+    val base = if (dark) Color(0xFF0B0614) else Color(0xFFF7F8FC)
+    val blobs = if (dark) listOf(
+        Triple(Color(0xFF7B61FF), Offset(0.22f, 0.18f), 0.90f),
+        Triple(Color(0xFF4285F4), Offset(0.82f, 0.30f), 0.78f),
+        Triple(Color(0xFF00C6FF), Offset(0.25f, 0.72f), 0.70f),
+        Triple(Color(0xFFD96570), Offset(0.85f, 0.82f), 0.62f)
+    ) else listOf(
+        Triple(Color(0xFF7B61FF), Offset(0.20f, 0.16f), 0.85f),
+        Triple(Color(0xFF4285F4), Offset(0.84f, 0.28f), 0.75f),
+        Triple(Color(0xFF00C6FF), Offset(0.22f, 0.74f), 0.65f),
+        Triple(Color(0xFFAFC3FF), Offset(0.85f, 0.84f), 0.72f)
+    )
+    Canvas(modifier) {
+        drawRect(base)
+        blobs.forEach { (color, rel, rad) ->
+            val center = Offset(size.width * rel.x, size.height * rel.y)
+            val radius = size.minDimension * rad
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        color.copy(alpha = if (dark) 0.42f else 0.22f),
+                        color.copy(alpha = if (dark) 0.16f else 0.08f),
+                        Color.Transparent
+                    ),
+                    center = center,
+                    radius = radius
+                ),
+                radius = radius,
+                center = center
+            )
+        }
+    }
+}
+
+@Composable
+private fun TvStatusCard(state: CastUiState) {
+    val found = state.tvStatus == TvStatus.FOUND ||
+        state.playback == PlaybackStatus.PLAYING || state.playback == PlaybackStatus.PAUSED
+    val dot: Color
+    val title: String
+    val sub: String
+    when {
+        found -> {
+            dot = Success
+            title = "ТВ: ${state.tvName.replace("[TV]", "").replace("Samsung", "Samsung").trim().ifBlank { "найден" }}"
+            sub = "подключён по Wi-Fi"
+        }
+        state.tvStatus == TvStatus.SEARCHING || state.busy -> {
+            dot = Warn
+            title = "Ищу телевизор…"
+            sub = "телефон и ТВ должны быть на одном Wi-Fi"
+        }
+        else -> {
+            dot = Err
+            title = "ТВ не найден"
+            sub = "проверьте Wi-Fi на телевизоре"
+        }
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = CardBg),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(modifier = Modifier.size(11.dp)) {
+                Surface(modifier = Modifier.fillMaxSize(), shape = CircleShape, color = dot) {}
+            }
+            Spacer(Modifier.width(9.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextDark,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    sub, fontSize = 12.sp, color = TextMuted,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlaybackCard(
+    state: CastUiState,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onStop: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = CardBg),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+            Text(
+                state.title.ifBlank { "Видео" },
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                color = TextDark,
+                lineHeight = 22.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            val statusText: String
+            val statusColor: Color
+            when (state.playback) {
+                PlaybackStatus.PLAYING -> {
+                    statusText = "Идёт показ на телевизоре"
+                    statusColor = Success
+                }
+                PlaybackStatus.PAUSED -> {
+                    statusText = "Пауза"
+                    statusColor = Warn
+                }
+                else -> {
+                    statusText = "Нажмите «Продолжить», чтобы смотреть дальше"
+                    statusColor = Warn
+                }
+            }
+            Text(statusText, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = statusColor)
+            if (state.position.isNotBlank() && state.position != "?") {
+                Text(
+                    if (state.duration.isNotBlank() && state.duration != "?") "${state.position} / ${state.duration}"
+                    else state.position,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextDark
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (state.playback == PlaybackStatus.PLAYING) {
+                    Button(
+                        onClick = onPause,
+                        modifier = Modifier.weight(1f).height(54.dp),
+                        shape = RoundedCornerShape(15.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Primary, contentColor = Color.White)
+                    ) {
+                        Text("Пауза", fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
+                } else {
+                    Button(
+                        onClick = onResume,
+                        modifier = Modifier.weight(1f).height(54.dp),
+                        shape = RoundedCornerShape(15.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Primary, contentColor = Color.White)
+                    ) {
+                        Text("Продолжить", fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onStop,
+                    modifier = Modifier.weight(1f).height(54.dp),
+                    shape = RoundedCornerShape(15.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp)
+                ) {
+                    Text("Остановить", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Err, maxLines = 1, softWrap = false)
+                }
+            }
+        }
+    }
+}

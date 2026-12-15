@@ -1,0 +1,502 @@
+package ru.family.videonatv
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+class CastService : Service() {
+    companion object {
+        const val ACTION_PLAY = "ru.family.videonatv.PLAY"
+        const val ACTION_PAUSE = "ru.family.videonatv.PAUSE"
+        const val ACTION_RESUME = "ru.family.videonatv.RESUME"
+        const val ACTION_STOP = "ru.family.videonatv.STOP"
+        const val EXTRA_LINK = "link"
+
+        private const val CHANNEL_ID = "cast_playback"
+        private const val NOTIF_ID = 1001
+        private const val PROXY_PORT = 8765
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mutex = Mutex()
+    private var proxy: ProxyServer? = null
+    private var currentTv: TvDevice? = null
+    private var currentRemote: RemoteVideo? = null
+    private var currentUri: String? = null
+    private var totalSize: Long = 0L
+    private var currentVideoId: String? = null
+    private var monitorJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createChannel()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val action = intent?.action ?: return START_NOT_STICKY
+        when (action) {
+            ACTION_PLAY -> {
+                val link = intent.getStringExtra(EXTRA_LINK)?.trim().orEmpty()
+                ensureForeground("Готовлю видео…")
+                if (link.isBlank()) {
+                    CastState.update {
+                        it.copy(busy = false, playback = PlaybackStatus.IDLE, serviceRunning = false,
+                            error = "Вставьте ссылку на видео ВКонтакте.")
+                    }
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                scope.launch { mutex.withLock { handlePlay(link) } }
+            }
+            ACTION_PAUSE -> scope.launch { mutex.withLock { handlePause() } }
+            ACTION_RESUME -> scope.launch { mutex.withLock { handleResume() } }
+            ACTION_STOP -> scope.launch { mutex.withLock { handleStop() } }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun createChannel() {
+        val nm = getSystemService(NotificationManager::class.java)
+        val ch = NotificationChannel(CHANNEL_ID, "Показ на телевизоре", NotificationManager.IMPORTANCE_LOW)
+        ch.description = "Уведомление о трансляции видео на телевизор"
+        ch.setShowBadge(false)
+        nm.createNotificationChannel(ch)
+    }
+
+    private fun servicePending(action: String, req: Int): PendingIntent {
+        val i = Intent(this, CastService::class.java).setAction(action)
+        return PendingIntent.getService(
+            this, req, i,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun buildNotification(
+        text: String,
+        playing: Boolean = false,
+        paused: Boolean = false,
+        stopped: Boolean = false
+    ): Notification {
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val b = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_tv)
+            .setContentTitle("Видео на ТВ")
+            .setContentText(text)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+        if (playing) b.addAction(R.drawable.ic_stat_tv, "Пауза", servicePending(ACTION_PAUSE, 1))
+        if (paused || stopped) b.addAction(R.drawable.ic_stat_tv, "Продолжить", servicePending(ACTION_RESUME, 2))
+        if (playing || paused || stopped) b.addAction(R.drawable.ic_stat_tv, "Стоп", servicePending(ACTION_STOP, 3))
+        return b.build()
+    }
+
+    private fun ensureForeground(
+        text: String,
+        playing: Boolean = false,
+        paused: Boolean = false,
+        stopped: Boolean = false
+    ) {
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0
+        ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(text, playing, paused, stopped), type)
+    }
+
+    private suspend fun discoverWithRetry(attempts: Int): TvDevice? {
+        for (i in 0 until attempts) {
+            val tv = runCatching { TvController.discover(applicationContext, 1800) }.getOrNull()
+            if (tv != null) return tv
+            delay(500)
+        }
+        return null
+    }
+
+    private fun acquireLocks() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VideoNaTV:cast").apply {
+                    setReferenceCounted(false)
+                    acquire(6 * 60 * 60 * 1000L)
+                }
+            }
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                @Suppress("DEPRECATION")
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "VideoNaTV:wifi").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseLocks() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Exception) {
+        }
+        wifiLock = null
+    }
+
+    private fun stopPlaybackInternal(sendTvStop: Boolean, cancelMonitor: Boolean = true) {
+        if (cancelMonitor) {
+            monitorJob?.cancel()
+            monitorJob = null
+        }
+        val tv = currentTv
+        val ps = proxy
+        proxy = null
+        try { ps?.stop() } catch (_: Exception) {}
+        if (sendTvStop && tv != null) {
+            runCatching { TvController.stop(tv.controlUrl) }
+        }
+        releaseLocks()
+        currentRemote = null
+        currentUri = null
+        totalSize = 0L
+    }
+
+    private suspend fun handlePlay(link: String) {
+        CastState.update {
+            it.copy(
+                busy = true, playback = PlaybackStatus.PREPARING, error = "", info = "Готовлю видео…",
+                title = "", position = "", duration = "", link = link, serviceRunning = true
+            )
+        }
+        val oldTv = currentTv
+        monitorJob?.cancel()
+        monitorJob = null
+        try { proxy?.stop() } catch (_: Exception) {}
+        proxy = null
+        if (oldTv != null) runCatching { TvController.stop(oldTv.controlUrl) }
+        releaseLocks()
+        currentRemote = null
+        currentUri = null
+        totalSize = 0L
+        currentTv = null
+
+        try {
+            ensureForeground("Готовлю видео…")
+            val remote = VkResolver.resolve(link)
+            currentRemote = remote
+            val vid = VkResolver.extractVideoId(link) ?: link
+            currentVideoId = vid
+            prefs().edit().putString("last_video_id", vid).putString("last_title", remote.title).apply()
+            CastState.update { it.copy(title = remote.title, info = "Ищу телевизор…") }
+            ensureForeground("Подготовка: ${remote.title.take(36)}")
+            val tv = discoverWithRetry(4) ?: throw UserException(
+                "Телевизор не найден. Проверьте, что он включён и подключён к той же сети Wi-Fi, что и телефон."
+            )
+            currentTv = tv
+            CastState.update {
+                it.copy(tvStatus = TvStatus.FOUND, tvName = tv.name, tvIp = tv.ip, info = "Готовлю поток…")
+            }
+            val ps = ProxyServer(remote.url, remote.headers)
+            ps.probe()
+            ps.start()
+            proxy = ps
+            totalSize = ps.totalSize
+            val ip = localIpFor(tv.ip)
+            val uri = "http://$ip:$PROXY_PORT/video.mp4"
+            currentUri = uri
+            CastState.update { it.copy(info = "Включаю на телевизоре…") }
+            TvController.setAvTransportUri(tv.controlUrl, uri, remote.title, ps.totalSize)
+            val ok = TvController.waitForPlaying(tv.controlUrl, 20)
+            if (!ok) {
+                val st = runCatching { TvController.getState(tv.controlUrl).state }.getOrDefault("?")
+                if (st != "PLAYING") throw UserException("Телевизор не начал показ (состояние: $st). Попробуйте ещё раз.")
+            }
+            acquireLocks()
+            val dur = formatDuration(remote.durationSeconds)
+            val savedPos = prefs().getString("last_pos", "0:00:00") ?: "0:00:00"
+            val savedDur = prefs().getString("last_dur", dur) ?: dur
+            val savedVid = prefs().getString("last_video_id", "") ?: ""
+            val posSec = TvController.timeToSeconds(savedPos)
+            val durSec = TvController.timeToSeconds(savedDur.ifBlank { dur })
+            val shouldResume = savedVid == vid && posSec > 5 && (durSec <= 0 || posSec < durSec - 10)
+            var shownPos = "0:00:00"
+            if (shouldResume) {
+                runCatching { TvController.seek(tv.controlUrl, savedPos) }
+                Thread.sleep(400)
+                shownPos = savedPos
+            }
+            CastState.update {
+                it.copy(
+                    busy = false, playback = PlaybackStatus.PLAYING, error = "", info = "",
+                    serviceRunning = true, position = shownPos,
+                    duration = dur.ifBlank { it.duration }
+                )
+            }
+            ensureForeground("Идёт показ: ${remote.title.take(45)}", playing = true)
+            startMonitor()
+        } catch (e: Exception) {
+            stopPlaybackInternal(sendTvStop = true)
+            val msg = if (e is UserException) (e.message ?: "Ошибка")
+            else "Не получилось включить видео: ${e.message ?: "неизвестная ошибка"}"
+            CastState.update {
+                it.copy(
+                    busy = false, playback = PlaybackStatus.IDLE, serviceRunning = false,
+                    error = msg, info = "", position = "", duration = "", title = ""
+                )
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    private fun startMonitor() {
+        monitorJob?.cancel()
+        monitorJob = scope.launch {
+            while (isActive && proxy != null) {
+                delay(5000)
+                try {
+                    val dev = currentTv ?: TvController.discover(applicationContext, 1500) ?: continue
+                    var st = TvController.getState(dev.controlUrl)
+                    if (st.state == "STOPPED" || st.state == "NO_MEDIA_PRESENT" || st.state == "NO_MEDIA") {
+                        val fresh = runCatching { TvController.discover(applicationContext, 1200) }.getOrNull()
+                        if (fresh != null && fresh.controlUrl != dev.controlUrl) {
+                            currentTv = fresh
+                            st = TvController.getState(fresh.controlUrl)
+                        }
+                    }
+                    val cur = CastState.state.value
+                    if (cur.busy) continue
+                    when (st.state) {
+                        "PLAYING" -> {
+                            saveProgress(st.position, st.duration)
+                            CastState.update {
+                                it.copy(
+                                    playback = PlaybackStatus.PLAYING, position = st.position,
+                                    duration = if (st.duration != "0:00:00" && st.duration != "?") st.duration else it.duration,
+                                    info = ""
+                                )
+                            }
+                        }
+                        "PAUSED_PLAYBACK" -> {
+                            saveProgress(st.position, st.duration)
+                            CastState.update {
+                                it.copy(playback = PlaybackStatus.PAUSED, position = st.position)
+                            }
+                        }
+                        "STOPPED", "NO_MEDIA_PRESENT", "NO_MEDIA" -> {
+                            if (isAtEnd(st.position, st.duration)) {
+                                val wasBusy = CastState.state.value.busy
+                                stopPlaybackInternal(sendTvStop = false, cancelMonitor = false)
+                                monitorJob = null
+                                CastState.update {
+                                    it.copy(
+                                        playback = PlaybackStatus.IDLE, serviceRunning = false, busy = false,
+                                        position = "", duration = "", info = "Показ завершён", error = ""
+                                    )
+                                }
+                                stopForeground(STOP_FOREGROUND_REMOVE)
+                                stopSelf()
+                                break
+                            } else if (cur.playback != PlaybackStatus.STOPPED) {
+                                val resumePos = st.position.takeIf { it.isNotBlank() && it != "0:00:00" && it != "?" }
+                                    ?: prefs().getString("last_pos", "0:00:00") ?: "0:00:00"
+                                CastState.update { it.copy(info = "Переподключение…") }
+                                var reconnected = false
+                                for (attempt in 0 until 2) {
+                                    try {
+                                        TvController.seek(dev.controlUrl, resumePos)
+                                        TvController.play(dev.controlUrl)
+                                        if (TvController.waitForPlaying(dev.controlUrl, 5)) { reconnected = true; break }
+                                    } catch (_: Exception) {}
+                                    val rem = currentRemote
+                                    val uri = currentUri
+                                    if (rem != null && uri != null) {
+                                        try {
+                                            TvController.setUriOnly(dev.controlUrl, uri, rem.title, totalSize)
+                                            runCatching { TvController.seek(dev.controlUrl, resumePos) }
+                                            Thread.sleep(300)
+                                            TvController.play(dev.controlUrl)
+                                            if (TvController.waitForPlaying(dev.controlUrl, 8)) { reconnected = true; break }
+                                        } catch (_: Exception) {}
+                                    }
+                                    delay(1500)
+                                }
+                                if (reconnected) {
+                                    CastState.update { it.copy(playback = PlaybackStatus.PLAYING, position = resumePos, info = "", error = "") }
+                                    val t = currentRemote?.title ?: CastState.state.value.title
+                                    ensureForeground("Идёт показ: ${t.take(45)}", playing = true)
+                                    continue
+                                }
+                                CastState.update {
+                                    it.copy(
+                                        playback = PlaybackStatus.STOPPED, position = st.position,
+                                        info = "Показ прервался. Нажмите «Продолжить»."
+                                    )
+                                }
+                                ensureForeground("Показ прервался", stopped = true)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private suspend fun handlePause() {
+        try {
+            val tv = currentTv ?: discoverWithRetry(2)
+                ?: throw UserException("Телевизор не найден.")
+            currentTv = tv
+            TvController.pause(tv.controlUrl)
+            CastState.update { it.copy(playback = PlaybackStatus.PAUSED, error = "", info = "") }
+            val title = currentRemote?.title ?: CastState.state.value.title
+            ensureForeground("Пауза: ${title.take(45)}", paused = true)
+        } catch (e: Exception) {
+            CastState.update {
+                it.copy(error = if (e is UserException) e.message ?: "Ошибка" else "Не удалось поставить на паузу.")
+            }
+        }
+    }
+
+    private suspend fun handleResume() {
+        try {
+            val ps = proxy ?: throw UserException("Сначала включите видео кнопкой «Включить на телевизоре».")
+            val remote = currentRemote ?: throw UserException("Сначала включите видео кнопкой «Включить на телевизоре».")
+            val uri = currentUri ?: throw UserException("Сначала включите видео кнопкой «Включить на телевизоре».")
+            if (!ps.isRunning()) throw UserException("Трансляция остановлена. Включите видео заново.")
+            val tv = runCatching { TvController.discover(applicationContext, 1800) }.getOrNull() ?: currentTv
+                ?: throw UserException("Телевизор не найден.")
+            currentTv = tv
+            val st = TvController.getState(tv.controlUrl)
+            val fallbackPos = prefs().getString("last_pos", "0:00:00") ?: "0:00:00"
+            val posToUse = st.position.takeIf { it.isNotBlank() && it != "0:00:00" && it != "?" } ?: fallbackPos
+            var playing = false
+            when (st.state) {
+                "PLAYING" -> playing = true
+                "PAUSED_PLAYBACK" -> {
+                    TvController.play(tv.controlUrl)
+                    playing = TvController.waitForPlaying(tv.controlUrl, 10)
+                }
+                "STOPPED", "NO_MEDIA_PRESENT", "NO_MEDIA" -> {
+                    if (posToUse.isNotBlank() && posToUse != "0:00:00" && posToUse != "?") {
+                        runCatching {
+                            TvController.seek(tv.controlUrl, posToUse)
+                            TvController.play(tv.controlUrl)
+                        }
+                        playing = TvController.waitForPlaying(tv.controlUrl, 8)
+                    }
+                    if (!playing) {
+                        TvController.setUriOnly(tv.controlUrl, uri, remote.title, totalSize)
+                        if (posToUse.isNotBlank() && posToUse != "0:00:00" && posToUse != "?") {
+                            runCatching { TvController.seek(tv.controlUrl, posToUse) }
+                        }
+                        delay(300)
+                        TvController.play(tv.controlUrl)
+                        playing = TvController.waitForPlaying(tv.controlUrl, 20)
+                    }
+                }
+                else -> {
+                    TvController.play(tv.controlUrl)
+                    playing = TvController.waitForPlaying(tv.controlUrl, 15)
+                }
+            }
+            if (!playing) throw UserException("Телевизор не продолжил показ. Попробуйте нажать «Включить на телевизоре».")
+            CastState.update {
+                it.copy(
+                    playback = PlaybackStatus.PLAYING, error = "", info = "",
+                    busy = false, serviceRunning = true
+                )
+            }
+            ensureForeground("Идёт показ: ${remote.title.take(45)}", playing = true)
+            acquireLocks()
+            startMonitor()
+        } catch (e: Exception) {
+            CastState.update {
+                it.copy(
+                    busy = false,
+                    error = if (e is UserException) e.message ?: "Ошибка" else "Не удалось продолжить показ."
+                )
+            }
+        }
+    }
+
+    private suspend fun handleStop() {
+        stopPlaybackInternal(sendTvStop = true)
+        CastState.update {
+            it.copy(
+                playback = PlaybackStatus.IDLE, serviceRunning = false, busy = false,
+                error = "", info = "", position = "", duration = "", title = ""
+            )
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun prefs() = getSharedPreferences("tvcast", Context.MODE_PRIVATE)
+
+    private fun saveProgress(pos: String, dur: String) {
+        if (pos.isBlank() || pos == "?" || pos == "0:00:00") return
+        val p = prefs()
+        val e = p.edit().putString("last_pos", pos).putString("last_dur", dur)
+        currentVideoId?.let { e.putString("last_video_id", it) }
+        currentRemote?.let { e.putString("last_title", it.title) }
+        e.apply()
+    }
+
+    private fun formatDuration(sec: Int): String {
+        if (sec <= 0) return ""
+        val h = sec / 3600
+        val m = (sec % 3600) / 60
+        val s = sec % 60
+        return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%d:%02d", m, s)
+    }
+
+    private fun isAtEnd(pos: String, dur: String): Boolean {
+        val d = TvController.timeToSeconds(dur)
+        val p = TvController.timeToSeconds(pos)
+        return d > 60 && p > 0 && p >= d - 3
+    }
+
+    override fun onDestroy() {
+        monitorJob?.cancel()
+        monitorJob = null
+        try { proxy?.stop() } catch (_: Exception) {}
+        proxy = null
+        releaseLocks()
+        scope.cancel()
+        super.onDestroy()
+    }
+}
