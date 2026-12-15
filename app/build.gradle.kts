@@ -10,19 +10,32 @@ android {
     buildToolsVersion = "35.0.0"
 
     defaultConfig {
-        applicationId = "ru.family.videonatv"
+        applicationId = "ru.limpaq.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = "2.5"
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        versionCode = 14
+        versionName = "2.6"
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file(System.getProperty("user.home") + "/.android/debug.keystore")
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

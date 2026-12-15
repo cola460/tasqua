@@ -13,7 +13,9 @@ import kotlin.concurrent.thread
 class ProxyServer(
     private val remoteUrl: String,
     private val remoteHeaders: Map<String, String>,
-    private val port: Int = 8765
+    private val port: Int = 8765,
+    private val path: String = "/video.mp4",
+    private val allowedIp: String? = null
 ) {
     @Volatile private var running = false
     @Volatile var totalSize: Long = 0L
@@ -82,8 +84,16 @@ class ProxyServer(
         }
     }
 
+    private fun allowed(sock: Socket): Boolean {
+        val ip = sock.inetAddress?.hostAddress ?: return false
+        if (ip == "127.0.0.1" || ip == "::1") return true
+        if (!allowedIp.isNullOrBlank()) return ip == allowedIp
+        return true
+    }
+
     private fun handleClient(sock: Socket) {
         try {
+            if (!allowed(sock)) return
             sock.soTimeout = 15000
             val inp = sock.getInputStream()
             val out = sock.getOutputStream()
@@ -91,6 +101,12 @@ class ProxyServer(
             val parts = requestLine.split(" ")
             if (parts.size < 2) return
             val method = parts[0].uppercase()
+            val reqPath = parts[1].substringBefore("?")
+            if (reqPath != path) {
+                out.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".toByteArray())
+                out.flush()
+                return
+            }
             val headers = HashMap<String, String>()
             while (true) {
                 val line = readLine(inp) ?: break

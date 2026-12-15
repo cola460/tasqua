@@ -1,6 +1,7 @@
 package ru.family.videonatv
 
 import android.Manifest
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
+import android.speech.tts.TextToSpeech
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -96,6 +98,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import java.util.Locale
 import kotlin.math.roundToInt
 
 private var darkPalette by mutableStateOf(false)
@@ -117,7 +120,12 @@ private enum class InputMode { SEARCH, LINK }
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        darkPalette = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val tm = getSharedPreferences("tvcast", Context.MODE_PRIVATE).getString("theme_mode", "system") ?: "system"
+        darkPalette = when (tm) {
+            "dark" -> true
+            "light" -> false
+            else -> (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        }
         setContent {
             val scheme = if (darkPalette) darkColorScheme(
                 primary = Primary, background = BgColor, surface = CardBg, onSurface = TextDark, error = Err
@@ -176,6 +184,46 @@ private fun MainScreen() {
     var voiceHint by remember { mutableStateOf("") }
     var voiceError by remember { mutableStateOf("") }
     val voiceRef = remember { mutableStateOf<VoiceInput?>(null) }
+    var recent by remember { mutableStateOf<List<HistoryStore.Item>>(emptyList()) }
+    var favorites by remember { mutableStateOf<List<HistoryStore.Item>>(emptyList()) }
+    var favCurrent by remember { mutableStateOf(false) }
+    var themeMode by remember { mutableStateOf(prefs.getString("theme_mode", "system") ?: "system") }
+    var showOnboarding by remember { mutableStateOf(!prefs.getBoolean("onboarding_done", false)) }
+    var showDiagnostics by remember { mutableStateOf(false) }
+    var diagText by remember { mutableStateOf("") }
+    var ttsEngine by remember { mutableStateOf<TextToSpeech?>(null) }
+    DisposableEffect(Unit) {
+        var t: TextToSpeech? = null
+        t = TextToSpeech(ctx) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                runCatching { t?.language = Locale("ru", "RU") }
+            }
+        }
+        ttsEngine = t
+        onDispose {
+            runCatching { t?.stop() }
+            runCatching { t?.shutdown() }
+            ttsEngine = null
+        }
+    }
+    fun speak(text: String) {
+        runCatching { ttsEngine?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "limpaq") }
+    }
+    fun applyTheme(mode: String) {
+        themeMode = mode
+        prefs.edit().putString("theme_mode", mode).apply()
+        darkPalette = when (mode) {
+            "dark" -> true
+            "light" -> false
+            else -> (ctx.applicationContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        }
+    }
+    LaunchedEffect(state.title, state.playback) {
+        recent = HistoryStore.loadRecent(ctx)
+        favorites = HistoryStore.loadFavorites(ctx)
+        val id = prefs.getString("last_video_id", "") ?: ""
+        favCurrent = HistoryStore.isFavorite(ctx, id)
+    }
 
     val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -215,6 +263,8 @@ private fun MainScreen() {
                 }
             }
         }
+        var fails = 0
+        var lastFullScan = 0L
         while (true) {
             if (!resumed) {
                 delay(1000)
@@ -235,17 +285,21 @@ private fun MainScreen() {
                             volume = vol, muted = mute ?: it.muted
                         )
                     }
-                    delay(9000)
+                    delay(20000)
                     continue
                 } else {
                     currentTv = null
                 }
             }
+            val now = System.currentTimeMillis()
+            val allowScan = now - lastFullScan > 60_000L
+            if (allowScan) lastFullScan = now
             val tv = withContext(Dispatchers.IO) {
-                runCatching { TvController.discover(ctx, 1500) }.getOrNull()
+                runCatching { TvController.discover(ctx, 1500, allowScan = allowScan) }.getOrNull()
             }
             currentTv = tv
             if (tv != null) {
+                fails = 0
                 prefs.edit().putString("last_tv_ip", tv.ip).putString("last_tv_name", tv.name).apply()
                 val vol = withContext(Dispatchers.IO) {
                     runCatching { TvController.getVolume(tv.renderingUrl) }.getOrNull()
@@ -259,10 +313,12 @@ private fun MainScreen() {
                         volume = vol, muted = mute ?: it.muted
                     )
                 }
-                delay(7000)
+                delay(20000)
             } else {
+                fails++
                 CastState.update { it.copy(tvStatus = TvStatus.NOT_FOUND, volume = null) }
-                delay(8000)
+                val backoff = minOf(8000L * (1L shl (fails - 1).coerceAtMost(3)), 60000L)
+                delay(backoff)
             }
         }
     }
@@ -498,6 +554,17 @@ private fun MainScreen() {
         }
     }
 
+    fun resumeLast() {
+        val st = CastState.state.value
+        if (!st.serviceRunning) {
+            val lastId = prefs.getString("last_video_id", "") ?: ""
+            if (lastId.isNotBlank()) startCast(lastId)
+            else CastState.update { it.copy(error = "Нет последнего фильма для продолжения.") }
+        } else {
+            sendAction(CastService.ACTION_RESUME)
+        }
+    }
+
     fun handleVoiceText(raw: String) {
         voiceError = ""
         val t = raw.lowercase().replace('ё', 'е')
@@ -505,47 +572,64 @@ private fun MainScreen() {
             .replace(Regex("\\s+"), " ").trim()
         if (t.isBlank()) {
             voiceError = "Ничего не расслышал. Попробуйте ещё раз."
+            speak("Не расслышал")
             return
         }
         val st = CastState.state.value
+        val num = Regex("(\\d{1,3})").find(t)?.groupValues?.get(1)?.toIntOrNull()
         when {
             t.contains("выключи телевизор") || t.contains("выключи тв") ||
                 t.contains("включи телевизор") || t.contains("включи тв") -> {
                 powerAction()
+                speak("Переключаю телевизор")
                 return
             }
             t.contains("выключи звук") || t.contains("без звука") || t.contains("заглуши") ||
                 (t.contains("выключи") && t.contains("звук")) -> {
                 if (!st.muted) toggleMute()
+                speak("Звук выключен")
                 return
             }
             t.contains("включи звук") || t.contains("верни звук") || t.contains("со звуком") -> {
                 if (st.muted) toggleMute()
+                speak("Звук включен")
                 return
             }
-            t == "громче" || t.contains("прибавь звук") || t.contains("сделай громче") -> {
-                changeVolume((st.volume ?: 20) + 5)
+            t.contains("громче") || t.contains("прибавь звук") || t.contains("сделай громче") -> {
+                val step = num ?: 5
+                changeVolume((st.volume ?: 20) + step)
+                speak("Громче")
                 return
             }
-            t == "тише" || t.contains("убавь звук") || t.contains("сделай тише") -> {
-                changeVolume((st.volume ?: 20) - 5)
+            t.contains("тише") || t.contains("убавь звук") || t.contains("сделай тише") -> {
+                val step = num ?: 5
+                changeVolume((st.volume ?: 20) - step)
+                speak("Тише")
+                return
+            }
+            (t.contains("громкость") || t.startsWith("звук")) && num != null -> {
+                changeVolume(num)
+                speak("Громкость $num")
+                return
+            }
+            t.contains("то же самое") || t.contains("продолжи фильм") || t.contains("включи последний") || t.contains("последний фильм") -> {
+                resumeLast()
+                speak("Продолжаю")
                 return
             }
             t == "пауза" || t.contains("на паузу") -> {
                 if (st.playback == PlaybackStatus.PLAYING) sendAction(CastService.ACTION_PAUSE)
+                speak("Пауза")
                 return
             }
             t == "продолжи" || t == "продолжить" || t.contains("возобнови") -> {
-                if (st.playback == PlaybackStatus.PAUSED || st.playback == PlaybackStatus.STOPPED) {
-                    if (!st.serviceRunning) {
-                        val lastId = prefs.getString("last_video_id", "") ?: ""
-                        if (lastId.isNotBlank()) startCast(lastId)
-                    } else sendAction(CastService.ACTION_RESUME)
-                }
+                if (st.playback == PlaybackStatus.PAUSED || st.playback == PlaybackStatus.STOPPED) resumeLast()
+                speak("Продолжаю")
                 return
             }
             t == "стоп" || t == "останови" || t == "остановить" || t.contains("останови показ") -> {
                 sendAction(CastService.ACTION_STOP)
+                speak("Остановлено")
                 return
             }
         }
@@ -562,11 +646,21 @@ private fun MainScreen() {
         }
         if (title.isBlank()) {
             voiceError = "Не понял название фильма. Скажите, например: «Включи Социальную сеть»."
+            speak("Не понял название фильма")
             return
+        }
+        // простая нормализация винительного падежа прилагательных: «социальную сеть» -> «социальная сеть»
+        title = title.split(" ").joinToString(" ") { w ->
+            when {
+                w.endsWith("ую") && w.length > 4 -> w.dropLast(2) + "ая"
+                w.endsWith("юю") && w.length > 4 -> w.dropLast(2) + "яя"
+                else -> w
+            }
         }
         query = title
         searchError = ""
         CastState.update { it.copy(error = "") }
+        speak("Ищу $title")
         runSearch(autoStart = true)
     }
 
@@ -624,11 +718,44 @@ private fun MainScreen() {
                 .padding(horizontal = 20.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            TvStatusCard(state)
+            TvStatusCard(state, onRetry = {
+                scope.launch {
+                    CastState.update { it.copy(tvStatus = TvStatus.SEARCHING, info = "Ищу телевизор…") }
+                    val tv = withContext(Dispatchers.IO) { runCatching { TvController.discover(ctx, 2500, allowScan = true) }.getOrNull() }
+                    currentTv = tv
+                    if (tv != null) {
+                        prefs.edit().putString("last_tv_ip", tv.ip).putString("last_tv_name", tv.name).apply()
+                        val vol = withContext(Dispatchers.IO) { runCatching { TvController.getVolume(tv.renderingUrl) }.getOrNull() }
+                        val mute = withContext(Dispatchers.IO) { runCatching { TvController.getMute(tv.renderingUrl) }.getOrNull() }
+                        CastState.update { it.copy(tvStatus = TvStatus.FOUND, tvName = tv.name, tvIp = tv.ip, volume = vol, muted = mute ?: it.muted, info = "") }
+                    } else {
+                        CastState.update { it.copy(tvStatus = TvStatus.NOT_FOUND, volume = null, info = "") }
+                    }
+                }
+            })
 
             RemoteCard(
                 state = state,
                 hasIr = hasIr,
+                themeLabel = when (themeMode) { "light" -> "Тема: светлая"; "dark" -> "Тема: тёмная"; else -> "Тема: авто" },
+                onThemeClick = {
+                    val next = when (themeMode) { "system" -> "light"; "light" -> "dark"; else -> "system" }
+                    applyTheme(next)
+                },
+                onDiagnostics = {
+                    val pkg = runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "?"
+                    val tvInfo = currentTv?.let { "${it.name} (${it.ip})" } ?: "не найден"
+                    diagText = buildString {
+                        appendLine("Limpaq $pkg")
+                        appendLine("ТВ: $tvInfo")
+                        appendLine("Состояние: ${CastState.state.value.playback}, ${CastState.state.value.position}/${CastState.state.value.duration}")
+                        appendLine("Громкость: ${CastState.state.value.volume}, mute=${CastState.state.value.muted}")
+                        appendLine("Последнее: ${prefs.getString("last_title", "")} (${prefs.getString("last_video_id", "")}) @ ${prefs.getString("last_pos", "")}")
+                        appendLine("— Журнал —")
+                        append(Diagnostics.dump())
+                    }
+                    showDiagnostics = true
+                },
                 onPower = { powerAction() },
                 onMute = { toggleMute() },
                 onVolumeSet = { v -> changeVolume(v) }
@@ -647,13 +774,18 @@ private fun MainScreen() {
             if (active) {
                 PlaybackCard(
                     state = state,
-                    onPause = { sendAction(CastService.ACTION_PAUSE) },
-                    onResume = {
-                        if (!CastState.state.value.serviceRunning) {
-                            val lastId = prefs.getString("last_video_id", "") ?: ""
-                            if (lastId.isNotBlank()) startCast(lastId) else sendAction(CastService.ACTION_RESUME)
-                        } else sendAction(CastService.ACTION_RESUME)
+                    isFavorite = favCurrent,
+                    onToggleFavorite = {
+                        val id = prefs.getString("last_video_id", "") ?: ""
+                        if (id.isNotBlank()) {
+                            val nowFav = HistoryStore.toggleFavorite(ctx, id, CastState.state.value.title)
+                            favCurrent = nowFav
+                            favorites = HistoryStore.loadFavorites(ctx)
+                            speak(if (nowFav) "Добавлено в избранное" else "Удалено из избранного")
+                        }
                     },
+                    onPause = { sendAction(CastService.ACTION_PAUSE) },
+                    onResume = { resumeLast() },
                     onStop = { sendAction(CastService.ACTION_STOP) }
                 )
             }
@@ -802,6 +934,21 @@ private fun MainScreen() {
                     }
                 }
 
+                if (recent.isNotEmpty() || favorites.isNotEmpty()) {
+                    if (recent.isNotEmpty()) {
+                        Text("Недавние", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextMuted)
+                        recent.take(4).forEach { item ->
+                            HistoryRow(item.title) { startCast(item.id) }
+                        }
+                    }
+                    if (favorites.isNotEmpty()) {
+                        Text("Избранное", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextMuted)
+                        favorites.take(4).forEach { item ->
+                            HistoryRow("★ " + item.title) { startCast(item.id) }
+                        }
+                    }
+                }
+
                 if (error.isNotBlank()) {
                     ErrorBox(error)
                 }
@@ -891,12 +1038,75 @@ private fun MainScreen() {
             }
         )
     }
+
+    if (showOnboarding) {
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("Добро пожаловать в Limpaq", fontSize = 20.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("1. Подключите телефон и телевизор к одной Wi-Fi сети (или к хотспоту телефона).", fontSize = 15.sp, lineHeight = 21.sp)
+                    Text("2. Введите название фильма или нажмите кнопку с микрофоном и скажите: «Включи Социальная сеть».", fontSize = 15.sp, lineHeight = 21.sp)
+                    Text("3. Приложение само найдёт фильм и включит его на телевизоре. Громкость и питание — в пульте сверху.", fontSize = 15.sp, lineHeight = 21.sp)
+                    Text("Если на телевизоре появится окно подтверждения — нажмите ОК на пульте (или приложение отправит ИК-сигнал, если в телефоне есть ИК-передатчик).", fontSize = 14.sp, lineHeight = 20.sp, color = TextMuted)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    prefs.edit().putBoolean("onboarding_done", true).apply()
+                    showOnboarding = false
+                }) { Text("Понятно", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) }
+            }
+        )
+    }
+
+    if (showDiagnostics) {
+        AlertDialog(
+            onDismissRequest = { showDiagnostics = false },
+            title = { Text("Диагностика", fontSize = 20.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(diagText, fontSize = 12.5.sp, lineHeight = 17.sp, color = TextDark)
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Limpaq diagnostics", diagText))
+                    Toast.makeText(ctx, "Скопировано", Toast.LENGTH_SHORT).show()
+                }) { Text("Скопировать", fontSize = 16.sp) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiagnostics = false }) { Text("Закрыть", fontSize = 16.sp) }
+            }
+        )
+    }
+}
+
+@Composable
+private fun HistoryRow(title: String, onClick: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = CardBg),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("▶", fontSize = 13.sp, color = Primary)
+            Spacer(Modifier.width(8.dp))
+            Text(title, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = TextDark, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
 }
 
 @Composable
 private fun RemoteCard(
     state: CastUiState,
     hasIr: Boolean,
+    themeLabel: String,
+    onThemeClick: () -> Unit,
+    onDiagnostics: () -> Unit,
     onPower: () -> Unit,
     onMute: () -> Unit,
     onVolumeSet: (Int) -> Unit
@@ -913,7 +1123,15 @@ private fun RemoteCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(11.dp)
         ) {
-            Text("Пульт телевизора", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextDark)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Пульт телевизора", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextDark, modifier = Modifier.weight(1f))
+                TextButton(onClick = onThemeClick, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                    Text(themeLabel, fontSize = 12.sp, color = Primary, maxLines = 1)
+                }
+                TextButton(onClick = onDiagnostics, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                    Text("Диагностика", fontSize = 12.sp, color = TextMuted, maxLines = 1)
+                }
+            }
             Text(
                 if (hasIr) "Питание — по ИК (направьте телефон на ТВ), громкость — по Wi-Fi."
                 else "ИК нет — питание по Wi-Fi (выключение с PIN, включение по Wake-on-LAN).",
@@ -1060,20 +1278,12 @@ private fun ErrorBox(text: String) {
 
 @Composable
 private fun NetworkThumb(url: String) {
+    val ctx = LocalContext.current
     var bmp by remember(url) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(url) {
         if (url.isNotBlank()) {
             bmp = withContext(Dispatchers.IO) {
-                runCatching {
-                    val req = Request.Builder().url(url)
-                        .header("User-Agent", "Mozilla/5.0")
-                        .build()
-                    Net.client.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) return@use null
-                        val bytes = resp.body?.bytes() ?: return@use null
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    }
-                }.getOrNull()
+                runCatching { ThumbCache.load(ctx, url) }.getOrNull()
             }
         }
     }
@@ -1185,7 +1395,7 @@ private fun LimpaqBackground(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun TvStatusCard(state: CastUiState) {
+private fun TvStatusCard(state: CastUiState, onRetry: () -> Unit) {
     val found = state.tvStatus == TvStatus.FOUND ||
         state.playback == PlaybackStatus.PLAYING || state.playback == PlaybackStatus.PAUSED
     val dot: Color
@@ -1232,6 +1442,11 @@ private fun TvStatusCard(state: CastUiState) {
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
             }
+            if (!found) {
+                TextButton(onClick = onRetry, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                    Text("Найти", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Primary)
+                }
+            }
         }
     }
 }
@@ -1239,6 +1454,8 @@ private fun TvStatusCard(state: CastUiState) {
 @Composable
 private fun PlaybackCard(
     state: CastUiState,
+    isFavorite: Boolean,
+    onToggleFavorite: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onStop: () -> Unit
@@ -1253,15 +1470,21 @@ private fun PlaybackCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(9.dp)
         ) {
-            Text(
-                state.title.ifBlank { "Видео" },
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold,
-                color = TextDark,
-                lineHeight = 22.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(verticalAlignment = Alignment.Top) {
+                Text(
+                    state.title.ifBlank { "Видео" },
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextDark,
+                    lineHeight = 22.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = onToggleFavorite, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
+                    Text(if (isFavorite) "★" else "☆", fontSize = 23.sp, color = if (isFavorite) Warn else TextMuted)
+                }
+            }
             val statusText: String
             val statusColor: Color
             when (state.playback) {

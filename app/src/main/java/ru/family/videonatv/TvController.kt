@@ -41,7 +41,7 @@ object TvController {
 
     private data class LocalNet(val addr: Inet4Address, val prefix: Int)
 
-    fun discover(context: Context?, timeoutMs: Long = 2000): TvDevice? {
+    fun discover(context: Context?, timeoutMs: Long = 2000, allowScan: Boolean = true): TvDevice? {
         val lock = try {
             val wm = context?.applicationContext?.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             wm?.createMulticastLock("tvcast-ssdp")?.apply {
@@ -63,7 +63,7 @@ object TvController {
             }
 
             // 2. Fallback for Android hotspot/AP mode: scan local /24 subnets and probe found hosts directly
-            if (locations.isEmpty()) {
+            if (locations.isEmpty() && allowScan) {
                 unicastSubnetScan(nets, locations)
             }
 

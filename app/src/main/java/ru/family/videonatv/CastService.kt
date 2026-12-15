@@ -16,6 +16,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,6 +50,9 @@ class CastService : Service() {
     private var totalSize: Long = 0L
     private var currentVideoId: String? = null
     @Volatile private var idleSinceMs: Long = 0L
+    @Volatile private var pausedSinceMs: Long = 0L
+    @Volatile private var lastSaveAt: Long = 0L
+    private var currentPath: String = "/video.mp4"
     private var monitorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -179,6 +183,10 @@ class CastService : Service() {
     }
 
     private fun stopPlaybackInternal(sendTvStop: Boolean, cancelMonitor: Boolean = true) {
+        if (currentVideoId != null) {
+            val cur = CastState.state.value
+            saveProgress(cur.position, cur.duration, force = true)
+        }
         if (cancelMonitor) {
             monitorJob?.cancel()
             monitorJob = null
@@ -198,6 +206,8 @@ class CastService : Service() {
 
     private suspend fun handlePlay(link: String) {
         idleSinceMs = 0L
+        pausedSinceMs = 0L
+        lastSaveAt = 0L
         CastState.update {
             it.copy(
                 busy = true, playback = PlaybackStatus.PREPARING, reconnecting = false, error = "", info = "Готовлю видео…",
@@ -223,6 +233,8 @@ class CastService : Service() {
             val vid = VkResolver.extractVideoId(link) ?: link
             currentVideoId = vid
             prefs().edit().putString("last_video_id", vid).putString("last_title", remote.title).apply()
+            HistoryStore.addRecent(applicationContext, vid, remote.title)
+            Diagnostics.log("resolved $vid: ${remote.title}")
             CastState.update { it.copy(title = remote.title, info = "Ищу телевизор…") }
             ensureForeground("Подготовка: ${remote.title.take(36)}")
             val tv = discoverWithRetry(4) ?: throw UserException(
@@ -232,13 +244,15 @@ class CastService : Service() {
             CastState.update {
                 it.copy(tvStatus = TvStatus.FOUND, tvName = tv.name, tvIp = tv.ip, info = "Готовлю поток…")
             }
-            val ps = ProxyServer(remote.url, remote.headers)
+            val token = UUID.randomUUID().toString().replace("-", "").take(10)
+            currentPath = "/video_$token.mp4"
+            val ps = ProxyServer(remote.url, remote.headers, path = currentPath, allowedIp = tv.ip)
             ps.probe()
             ps.start()
             proxy = ps
             totalSize = ps.totalSize
             val ip = localIpFor(tv.ip)
-            val uri = "http://$ip:$PROXY_PORT/video.mp4"
+            val uri = "http://$ip:$PROXY_PORT$currentPath"
             currentUri = uri
             CastState.update { it.copy(info = "Включаю на телевизоре…") }
             var uriDone = false
@@ -288,6 +302,7 @@ class CastService : Service() {
             ensureForeground("Идёт показ: ${remote.title.take(45)}", playing = true)
             startMonitor()
         } catch (e: Exception) {
+            Diagnostics.log("play error: ${e.message}")
             stopPlaybackInternal(sendTvStop = true)
             val msg = if (e is UserException) (e.message ?: "Ошибка")
             else "Не получилось включить видео: ${e.message ?: "неизвестная ошибка"}"
@@ -306,12 +321,12 @@ class CastService : Service() {
         monitorJob?.cancel()
         monitorJob = scope.launch {
             while (isActive && proxy != null) {
-                delay(5000)
+                delay(7000)
                 try {
-                    val dev = currentTv ?: TvController.discover(applicationContext, 1500) ?: continue
+                    val dev = currentTv ?: TvController.discover(applicationContext, 1500, allowScan = false) ?: continue
                     var st = TvController.getState(dev.controlUrl)
                     if (st.state == "STOPPED" || st.state == "NO_MEDIA_PRESENT" || st.state == "NO_MEDIA") {
-                        val fresh = runCatching { TvController.discover(applicationContext, 1200) }.getOrNull()
+                        val fresh = runCatching { TvController.discover(applicationContext, 1200, allowScan = false) }.getOrNull()
                         if (fresh != null && fresh.controlUrl != dev.controlUrl) {
                             currentTv = fresh
                             st = TvController.getState(fresh.controlUrl)
@@ -322,6 +337,8 @@ class CastService : Service() {
                     when (st.state) {
                         "PLAYING" -> {
                             idleSinceMs = 0L
+                            pausedSinceMs = 0L
+                            if (wakeLock == null) acquireLocks()
                             saveProgress(st.position, st.duration)
                             CastState.update {
                                 it.copy(
@@ -332,8 +349,11 @@ class CastService : Service() {
                             }
                         }
                         "PAUSED_PLAYBACK" -> {
-                            if (idleSinceMs == 0L) idleSinceMs = System.currentTimeMillis()
-                            saveProgress(st.position, st.duration)
+                            val now = System.currentTimeMillis()
+                            if (idleSinceMs == 0L) idleSinceMs = now
+                            if (pausedSinceMs == 0L) pausedSinceMs = now
+                            if (now - pausedSinceMs > 60_000L) releaseLocks()
+                            saveProgress(st.position, st.duration, force = true)
                             CastState.update {
                                 it.copy(playback = PlaybackStatus.PAUSED, position = st.position)
                             }
@@ -360,8 +380,13 @@ class CastService : Service() {
                                 val deadline = minOf(System.currentTimeMillis() + 10 * 60 * 1000L, idleSinceMs + 15 * 60 * 1000L)
                                 CastState.update { it.copy(reconnecting = true, info = "Связь пропала — переподключаюсь…") }
                                 ensureForeground("Переподключение…", stopped = true)
+                                var attempts = 0
                                 while (isActive && System.currentTimeMillis() < deadline && proxy != null) {
                                     if (isNetworkAvailable()) {
+                                        attempts++
+                                        if (attempts % 3 == 1 && attempts > 1) {
+                                            runCatching { refreshRemoteAndProxy() }
+                                        }
                                         try {
                                             TvController.seek(dev.controlUrl, resumePos)
                                             TvController.play(dev.controlUrl)
@@ -383,6 +408,9 @@ class CastService : Service() {
                                 }
                                 if (reconnected) {
                                     idleSinceMs = 0L
+                                    pausedSinceMs = 0L
+                                    if (wakeLock == null) acquireLocks()
+                                    Diagnostics.log("reconnected at $resumePos")
                                     CastState.update {
                                         it.copy(
                                             playback = PlaybackStatus.PLAYING, position = resumePos,
@@ -393,6 +421,7 @@ class CastService : Service() {
                                     ensureForeground("Идёт показ: ${t.take(45)}", playing = true)
                                     continue
                                 }
+                                Diagnostics.log("reconnect timeout")
                                 CastState.update {
                                     it.copy(
                                         playback = PlaybackStatus.STOPPED, position = st.position,
@@ -411,6 +440,27 @@ class CastService : Service() {
                 } catch (_: Exception) {
                 }
             }
+        }
+    }
+
+    private fun refreshRemoteAndProxy(): Boolean {
+        return try {
+            val vid = currentVideoId ?: return false
+            val tv = currentTv ?: return false
+            Diagnostics.log("refreshing VK url for $vid")
+            val rem = VkResolver.resolve(vid)
+            try { proxy?.stop() } catch (_: Exception) {}
+            val ps = ProxyServer(rem.url, rem.headers, path = currentPath, allowedIp = tv.ip)
+            ps.probe()
+            ps.start()
+            proxy = ps
+            currentRemote = rem
+            totalSize = ps.totalSize
+            Diagnostics.log("proxy refreshed, size=${ps.totalSize}")
+            true
+        } catch (e: Exception) {
+            Diagnostics.log("proxy refresh failed: ${e.message}")
+            false
         }
     }
 
@@ -433,7 +483,9 @@ class CastService : Service() {
                 ?: throw UserException("Телевизор не найден.")
             currentTv = tv
             TvController.pause(tv.controlUrl)
-            if (idleSinceMs == 0L) idleSinceMs = System.currentTimeMillis()
+            val now = System.currentTimeMillis()
+            if (idleSinceMs == 0L) idleSinceMs = now
+            pausedSinceMs = now
             CastState.update { it.copy(playback = PlaybackStatus.PAUSED, error = "", info = "") }
             val title = currentRemote?.title ?: CastState.state.value.title
             ensureForeground("Пауза: ${title.take(45)}", paused = true)
@@ -488,6 +540,8 @@ class CastService : Service() {
             }
             if (!playing) throw UserException("Телевизор не продолжил показ. Попробуйте нажать «Включить на телевизоре».")
             idleSinceMs = 0L
+            pausedSinceMs = 0L
+            acquireLocks()
             CastState.update {
                 it.copy(
                     playback = PlaybackStatus.PLAYING, error = "", info = "", reconnecting = false,
@@ -554,8 +608,11 @@ class CastService : Service() {
 
     private fun prefs() = getSharedPreferences("tvcast", Context.MODE_PRIVATE)
 
-    private fun saveProgress(pos: String, dur: String) {
+    private fun saveProgress(pos: String, dur: String, force: Boolean = false) {
         if (pos.isBlank() || pos == "?" || pos == "0:00:00") return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastSaveAt < 12000L) return
+        lastSaveAt = now
         val p = prefs()
         val e = p.edit().putString("last_pos", pos).putString("last_dur", dur)
         currentVideoId?.let { e.putString("last_video_id", it) }
