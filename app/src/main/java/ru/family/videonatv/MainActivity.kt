@@ -68,9 +68,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -561,22 +564,48 @@ private fun MainScreen() {
                                 unfocusedContainerColor = FieldBg
                             )
                         )
-                        Button(
-                            onClick = { runSearch() },
-                            enabled = !searchBusy && !state.busy,
-                            modifier = Modifier.fillMaxWidth().height(58.dp),
-                            shape = RoundedCornerShape(16.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Primary, contentColor = Color.White,
-                                disabledContainerColor = PrimarySoft, disabledContentColor = Color.White
-                            )
+                        val canSearch = !searchBusy && !state.busy
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(60.dp)
+                                .alpha(if (canSearch) 1f else 0.6f)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(
+                                    Brush.horizontalGradient(
+                                        listOf(Color(0xFF1F5EFF), Color(0xFF6B4BFF))
+                                    )
+                                )
+                                .clickable(enabled = canSearch) { runSearch() },
+                            contentAlignment = Alignment.Center
                         ) {
                             if (searchBusy) {
-                                CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(22.dp))
-                                Spacer(Modifier.width(12.dp))
-                                Text("Ищу…", fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(22.dp))
+                                    Spacer(Modifier.width(12.dp))
+                                    Text("Ищу…", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                }
                             } else {
-                                Text("Найти фильм", fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Canvas(modifier = Modifier.size(21.dp)) {
+                                        val sw = 2.4.dp.toPx()
+                                        drawCircle(
+                                            color = Color.White,
+                                            radius = size.minDimension * 0.31f,
+                                            center = Offset(size.width * 0.43f, size.height * 0.43f),
+                                            style = Stroke(width = sw)
+                                        )
+                                        drawLine(
+                                            color = Color.White,
+                                            start = Offset(size.width * 0.66f, size.height * 0.66f),
+                                            end = Offset(size.width * 0.88f, size.height * 0.88f),
+                                            strokeWidth = sw,
+                                            cap = StrokeCap.Round
+                                        )
+                                    }
+                                    Spacer(Modifier.width(10.dp))
+                                    Text("Найти фильм", fontSize = 19.sp, fontWeight = FontWeight.ExtraBold, color = Color.White, maxLines = 1)
+                                }
                             }
                         }
                     }
