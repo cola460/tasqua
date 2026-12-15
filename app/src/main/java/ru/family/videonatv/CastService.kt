@@ -48,6 +48,7 @@ class CastService : Service() {
     private var currentUri: String? = null
     private var totalSize: Long = 0L
     private var currentVideoId: String? = null
+    @Volatile private var idleSinceMs: Long = 0L
     private var monitorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -196,6 +197,7 @@ class CastService : Service() {
     }
 
     private suspend fun handlePlay(link: String) {
+        idleSinceMs = 0L
         CastState.update {
             it.copy(
                 busy = true, playback = PlaybackStatus.PREPARING, reconnecting = false, error = "", info = "Готовлю видео…",
@@ -319,6 +321,7 @@ class CastService : Service() {
                     if (cur.busy) continue
                     when (st.state) {
                         "PLAYING" -> {
+                            idleSinceMs = 0L
                             saveProgress(st.position, st.duration)
                             CastState.update {
                                 it.copy(
@@ -329,12 +332,14 @@ class CastService : Service() {
                             }
                         }
                         "PAUSED_PLAYBACK" -> {
+                            if (idleSinceMs == 0L) idleSinceMs = System.currentTimeMillis()
                             saveProgress(st.position, st.duration)
                             CastState.update {
                                 it.copy(playback = PlaybackStatus.PAUSED, position = st.position)
                             }
                         }
                         "STOPPED", "NO_MEDIA_PRESENT", "NO_MEDIA" -> {
+                            if (idleSinceMs == 0L) idleSinceMs = System.currentTimeMillis()
                             if (isAtEnd(st.position, st.duration)) {
                                 val wasBusy = CastState.state.value.busy
                                 stopPlaybackInternal(sendTvStop = false, cancelMonitor = false)
@@ -352,7 +357,7 @@ class CastService : Service() {
                                 val resumePos = st.position.takeIf { it.isNotBlank() && it != "0:00:00" && it != "?" }
                                     ?: prefs().getString("last_pos", "0:00:00") ?: "0:00:00"
                                 var reconnected = false
-                                val deadline = System.currentTimeMillis() + 10 * 60 * 1000L
+                                val deadline = minOf(System.currentTimeMillis() + 10 * 60 * 1000L, idleSinceMs + 15 * 60 * 1000L)
                                 CastState.update { it.copy(reconnecting = true, info = "Связь пропала — переподключаюсь…") }
                                 ensureForeground("Переподключение…", stopped = true)
                                 while (isActive && System.currentTimeMillis() < deadline && proxy != null) {
@@ -377,6 +382,7 @@ class CastService : Service() {
                                     delay(3000)
                                 }
                                 if (reconnected) {
+                                    idleSinceMs = 0L
                                     CastState.update {
                                         it.copy(
                                             playback = PlaybackStatus.PLAYING, position = resumePos,
@@ -398,10 +404,27 @@ class CastService : Service() {
                             }
                         }
                     }
+                    if (idleSinceMs != 0L && System.currentTimeMillis() - idleSinceMs >= 15 * 60 * 1000L) {
+                        terminateIdle()
+                        return@launch
+                    }
                 } catch (_: Exception) {
                 }
             }
         }
+    }
+
+    private fun terminateIdle() {
+        stopPlaybackInternal(sendTvStop = true, cancelMonitor = false)
+        monitorJob = null
+        CastState.update {
+            it.copy(
+                playback = PlaybackStatus.STOPPED, serviceRunning = false, busy = false,
+                reconnecting = false, error = "", info = "Остановлено после 15 минут простоя. Позиция сохранена."
+            )
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     private suspend fun handlePause() {
@@ -410,6 +433,7 @@ class CastService : Service() {
                 ?: throw UserException("Телевизор не найден.")
             currentTv = tv
             TvController.pause(tv.controlUrl)
+            if (idleSinceMs == 0L) idleSinceMs = System.currentTimeMillis()
             CastState.update { it.copy(playback = PlaybackStatus.PAUSED, error = "", info = "") }
             val title = currentRemote?.title ?: CastState.state.value.title
             ensureForeground("Пауза: ${title.take(45)}", paused = true)
@@ -463,6 +487,7 @@ class CastService : Service() {
                 }
             }
             if (!playing) throw UserException("Телевизор не продолжил показ. Попробуйте нажать «Включить на телевизоре».")
+            idleSinceMs = 0L
             CastState.update {
                 it.copy(
                     playback = PlaybackStatus.PLAYING, error = "", info = "", reconnecting = false,
