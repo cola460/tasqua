@@ -8,6 +8,7 @@ object IrRemote {
     // header 4500/4500 us, bit mark 560 us, '1' space 1690 us, '0' space 560 us, stop 560 us.
     // Power code 0xE0E040BF (customer 0x07, command 0x02), sent MSB first.
     private const val SAMSUNG_POWER = 0xE0E040BFL
+    private const val SAMSUNG_ENTER = 0xE0E016E9L
 
     fun hasEmitter(context: Context): Boolean {
         return try {
@@ -32,7 +33,7 @@ object IrRemote {
         return p.toIntArray()
     }
 
-    fun togglePower(context: Context) {
+    private fun transmit(context: Context, code: Long) {
         val ir = try {
             context.applicationContext.getSystemService(Context.CONSUMER_IR_SERVICE) as? ConsumerIrManager
         } catch (_: Exception) {
@@ -42,9 +43,13 @@ object IrRemote {
             throw UserException("В этом телефоне нет ИК-передатчика. ИК-пульт недоступен.")
         }
         try {
-            ir.transmit(38000, buildSamsungPattern(SAMSUNG_POWER))
+            ir.transmit(38000, buildSamsungPattern(code))
         } catch (e: Exception) {
             throw UserException("Не удалось отправить ИК-сигнал: ${e.message ?: "ошибка"}")
         }
     }
+
+    fun togglePower(context: Context) = transmit(context, SAMSUNG_POWER)
+
+    fun pressOk(context: Context) = transmit(context, SAMSUNG_ENTER)
 }

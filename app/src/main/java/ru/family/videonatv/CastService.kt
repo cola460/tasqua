@@ -8,6 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -196,7 +198,7 @@ class CastService : Service() {
     private suspend fun handlePlay(link: String) {
         CastState.update {
             it.copy(
-                busy = true, playback = PlaybackStatus.PREPARING, error = "", info = "Готовлю видео…",
+                busy = true, playback = PlaybackStatus.PREPARING, reconnecting = false, error = "", info = "Готовлю видео…",
                 title = "", position = "", duration = "", link = link, serviceRunning = true
             )
         }
@@ -237,8 +239,25 @@ class CastService : Service() {
             val uri = "http://$ip:$PROXY_PORT/video.mp4"
             currentUri = uri
             CastState.update { it.copy(info = "Включаю на телевизоре…") }
-            TvController.setAvTransportUri(tv.controlUrl, uri, remote.title, ps.totalSize)
-            val ok = TvController.waitForPlaying(tv.controlUrl, 20)
+            var uriDone = false
+            val confirmTimer = scope.launch {
+                delay(2500)
+                if (!uriDone && CastState.state.value.playback == PlaybackStatus.PREPARING) {
+                    if (IrRemote.hasEmitter(applicationContext)) {
+                        CastState.update { it.copy(info = "Подтверждаю на телевизоре…") }
+                        runCatching { IrRemote.pressOk(applicationContext) }
+                    } else {
+                        CastState.update { it.copy(info = "Если на ТВ появилось окно — нажмите ОК на пульте") }
+                    }
+                }
+            }
+            try {
+                TvController.setAvTransportUri(tv.controlUrl, uri, remote.title, ps.totalSize)
+            } finally {
+                uriDone = true
+                confirmTimer.cancel()
+            }
+            val ok = waitForPlayingWithConfirm(tv.controlUrl, 25)
             if (!ok) {
                 val st = runCatching { TvController.getState(tv.controlUrl).state }.getOrDefault("?")
                 if (st != "PLAYING") throw UserException("Телевизор не начал показ (состояние: $st). Попробуйте ещё раз.")
@@ -332,29 +351,38 @@ class CastService : Service() {
                             } else if (cur.playback != PlaybackStatus.STOPPED) {
                                 val resumePos = st.position.takeIf { it.isNotBlank() && it != "0:00:00" && it != "?" }
                                     ?: prefs().getString("last_pos", "0:00:00") ?: "0:00:00"
-                                CastState.update { it.copy(info = "Переподключение…") }
                                 var reconnected = false
-                                for (attempt in 0 until 2) {
-                                    try {
-                                        TvController.seek(dev.controlUrl, resumePos)
-                                        TvController.play(dev.controlUrl)
-                                        if (TvController.waitForPlaying(dev.controlUrl, 5)) { reconnected = true; break }
-                                    } catch (_: Exception) {}
-                                    val rem = currentRemote
-                                    val uri = currentUri
-                                    if (rem != null && uri != null) {
+                                val deadline = System.currentTimeMillis() + 10 * 60 * 1000L
+                                CastState.update { it.copy(reconnecting = true, info = "Связь пропала — переподключаюсь…") }
+                                ensureForeground("Переподключение…", stopped = true)
+                                while (isActive && System.currentTimeMillis() < deadline && proxy != null) {
+                                    if (isNetworkAvailable()) {
                                         try {
-                                            TvController.setUriOnly(dev.controlUrl, uri, rem.title, totalSize)
-                                            runCatching { TvController.seek(dev.controlUrl, resumePos) }
-                                            Thread.sleep(300)
+                                            TvController.seek(dev.controlUrl, resumePos)
                                             TvController.play(dev.controlUrl)
-                                            if (TvController.waitForPlaying(dev.controlUrl, 8)) { reconnected = true; break }
+                                            if (TvController.waitForPlaying(dev.controlUrl, 4)) { reconnected = true; break }
                                         } catch (_: Exception) {}
+                                        val rem = currentRemote
+                                        val uri = currentUri
+                                        if (rem != null && uri != null) {
+                                            try {
+                                                TvController.setUriOnly(dev.controlUrl, uri, rem.title, totalSize)
+                                                runCatching { TvController.seek(dev.controlUrl, resumePos) }
+                                                Thread.sleep(250)
+                                                TvController.play(dev.controlUrl)
+                                                if (TvController.waitForPlaying(dev.controlUrl, 7)) { reconnected = true; break }
+                                            } catch (_: Exception) {}
+                                        }
                                     }
-                                    delay(1500)
+                                    delay(3000)
                                 }
                                 if (reconnected) {
-                                    CastState.update { it.copy(playback = PlaybackStatus.PLAYING, position = resumePos, info = "", error = "") }
+                                    CastState.update {
+                                        it.copy(
+                                            playback = PlaybackStatus.PLAYING, position = resumePos,
+                                            info = "", error = "", reconnecting = false
+                                        )
+                                    }
                                     val t = currentRemote?.title ?: CastState.state.value.title
                                     ensureForeground("Идёт показ: ${t.take(45)}", playing = true)
                                     continue
@@ -362,6 +390,7 @@ class CastService : Service() {
                                 CastState.update {
                                     it.copy(
                                         playback = PlaybackStatus.STOPPED, position = st.position,
+                                        reconnecting = false,
                                         info = "Показ прервался. Нажмите «Продолжить»."
                                     )
                                 }
@@ -436,7 +465,7 @@ class CastService : Service() {
             if (!playing) throw UserException("Телевизор не продолжил показ. Попробуйте нажать «Включить на телевизоре».")
             CastState.update {
                 it.copy(
-                    playback = PlaybackStatus.PLAYING, error = "", info = "",
+                    playback = PlaybackStatus.PLAYING, error = "", info = "", reconnecting = false,
                     busy = false, serviceRunning = true
                 )
             }
@@ -457,12 +486,45 @@ class CastService : Service() {
         stopPlaybackInternal(sendTvStop = true)
         CastState.update {
             it.copy(
-                playback = PlaybackStatus.IDLE, serviceRunning = false, busy = false,
+                playback = PlaybackStatus.IDLE, serviceRunning = false, busy = false, reconnecting = false,
                 error = "", info = "", position = "", duration = "", title = ""
             )
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private fun isNetworkAvailable(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val n = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(n) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun waitForPlayingWithConfirm(ctrl: String, timeoutSeconds: Int = 25): Boolean {
+        var confirmSent = false
+        for (i in 2 until timeoutSeconds) {
+            Thread.sleep(1000)
+            val st = try { TvController.getState(ctrl) } catch (_: Exception) { continue }
+            when (st.state) {
+                "PLAYING" -> return true
+                "PAUSED_PLAYBACK" -> runCatching { TvController.play(ctrl) }
+            }
+            if (i == 5 && !confirmSent) {
+                confirmSent = true
+                if (IrRemote.hasEmitter(applicationContext)) {
+                    CastState.update { it.copy(info = "Подтверждаю на телевизоре…") }
+                    runCatching { IrRemote.pressOk(applicationContext) }
+                } else {
+                    CastState.update { it.copy(info = "Если на ТВ появилось окно — нажмите ОК на пульте") }
+                }
+            }
+        }
+        return try { TvController.getState(ctrl).state == "PLAYING" } catch (_: Exception) { false }
     }
 
     private fun prefs() = getSharedPreferences("tvcast", Context.MODE_PRIVATE)

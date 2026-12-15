@@ -1087,7 +1087,11 @@ private fun PlaybackCard(
                     statusColor = Warn
                 }
             }
-            Text(statusText, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = statusColor)
+            if (state.reconnecting) {
+                Text("Связь пропала — переподключаюсь…", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Warn)
+            } else {
+                Text(statusText, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = statusColor)
+            }
             if (state.position.isNotBlank() && state.position != "?") {
                 Text(
                     if (state.duration.isNotBlank() && state.duration != "?") "${state.position} / ${state.duration}"

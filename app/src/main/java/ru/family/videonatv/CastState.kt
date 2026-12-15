@@ -21,7 +21,8 @@ data class CastUiState(
     val serviceRunning: Boolean = false,
     val volume: Int? = null,
     val muted: Boolean = false,
-    val remoteBusy: Boolean = false
+    val remoteBusy: Boolean = false,
+    val reconnecting: Boolean = false
 )
 
 object CastState {
