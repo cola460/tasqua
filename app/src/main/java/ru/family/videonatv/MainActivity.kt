@@ -171,6 +171,11 @@ private fun MainScreen() {
     var pinError by remember { mutableStateOf("") }
     var pairingBusy by remember { mutableStateOf(false) }
     val hasIr = remember { IrRemote.hasEmitter(ctx) }
+    var voiceListening by remember { mutableStateOf(false) }
+    var voiceLoading by remember { mutableStateOf(false) }
+    var voiceHint by remember { mutableStateOf("") }
+    var voiceError by remember { mutableStateOf("") }
+    val voiceRef = remember { mutableStateOf<VoiceInput?>(null) }
 
     val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -179,6 +184,13 @@ private fun MainScreen() {
     DisposableEffect(lifecycleOwner) {
         val obs = LifecycleEventObserver { _, event ->
             resumed = event == Lifecycle.Event.ON_RESUME
+            if (event == Lifecycle.Event.ON_STOP) {
+                voiceRef.value?.shutdown()
+                voiceRef.value = null
+                voiceListening = false
+                voiceLoading = false
+                voiceHint = ""
+            }
         }
         lifecycleOwner.lifecycle.addObserver(obs)
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
@@ -295,7 +307,7 @@ private fun MainScreen() {
         }
     }
 
-    fun runSearch() {
+    fun runSearch(autoStart: Boolean = false) {
         val q = query.trim()
         if (q.isBlank()) {
             searchError = "Введите название фильма."
@@ -315,6 +327,11 @@ private fun MainScreen() {
                 results = list
                 if (list.isEmpty()) {
                     searchError = "Ничего не найдено. Попробуйте написать название по-другому."
+                } else if (autoStart) {
+                    val pick = list.firstOrNull { it.durationSeconds >= 300 && it.width >= it.height }
+                        ?: list.firstOrNull { it.width >= it.height }
+                        ?: list.firstOrNull()
+                    if (pick != null) startCast(pick.videoId)
                 }
             }.onFailure { e ->
                 results = emptyList()
@@ -481,10 +498,120 @@ private fun MainScreen() {
         }
     }
 
+    fun handleVoiceText(raw: String) {
+        voiceError = ""
+        val t = raw.lowercase().replace('ё', 'е')
+            .replace(Regex("[^а-яa-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        if (t.isBlank()) {
+            voiceError = "Ничего не расслышал. Попробуйте ещё раз."
+            return
+        }
+        val st = CastState.state.value
+        when {
+            t.contains("выключи телевизор") || t.contains("выключи тв") ||
+                t.contains("включи телевизор") || t.contains("включи тв") -> {
+                powerAction()
+                return
+            }
+            t.contains("выключи звук") || t.contains("без звука") || t.contains("заглуши") ||
+                (t.contains("выключи") && t.contains("звук")) -> {
+                if (!st.muted) toggleMute()
+                return
+            }
+            t.contains("включи звук") || t.contains("верни звук") || t.contains("со звуком") -> {
+                if (st.muted) toggleMute()
+                return
+            }
+            t == "громче" || t.contains("прибавь звук") || t.contains("сделай громче") -> {
+                changeVolume((st.volume ?: 20) + 5)
+                return
+            }
+            t == "тише" || t.contains("убавь звук") || t.contains("сделай тише") -> {
+                changeVolume((st.volume ?: 20) - 5)
+                return
+            }
+            t == "пауза" || t.contains("на паузу") -> {
+                if (st.playback == PlaybackStatus.PLAYING) sendAction(CastService.ACTION_PAUSE)
+                return
+            }
+            t == "продолжи" || t == "продолжить" || t.contains("возобнови") -> {
+                if (st.playback == PlaybackStatus.PAUSED || st.playback == PlaybackStatus.STOPPED) {
+                    if (!st.serviceRunning) {
+                        val lastId = prefs.getString("last_video_id", "") ?: ""
+                        if (lastId.isNotBlank()) startCast(lastId)
+                    } else sendAction(CastService.ACTION_RESUME)
+                }
+                return
+            }
+            t == "стоп" || t == "останови" || t == "остановить" || t.contains("останови показ") -> {
+                sendAction(CastService.ACTION_STOP)
+                return
+            }
+        }
+        var title = t
+        for (p in listOf("включи", "включить", "поставь", "поставить", "найди", "найти",
+            "покажи", "показать", "запусти", "запустить", "вруби", "врубить")) {
+            if (title.startsWith("$p ")) { title = title.removePrefix("$p ").trim(); break }
+        }
+        if (title.startsWith("пожалуйста ")) title = title.removePrefix("пожалуйста ").trim()
+        if (title.startsWith("фильм ")) title = title.removePrefix("фильм ").trim()
+        if (title.startsWith("кино ")) title = title.removePrefix("кино ").trim()
+        for (suf in listOf(" на телевизоре", " на тв", " на телике", " пожалуйста")) {
+            if (title.endsWith(suf)) title = title.removeSuffix(suf).trim()
+        }
+        if (title.isBlank()) {
+            voiceError = "Не понял название фильма. Скажите, например: «Включи Социальную сеть»."
+            return
+        }
+        query = title
+        searchError = ""
+        CastState.update { it.copy(error = "") }
+        runSearch(autoStart = true)
+    }
+
+    fun startVoice() {
+        if (voiceLoading || voiceListening) {
+            voiceRef.value?.stop()
+            voiceListening = false
+            voiceLoading = false
+            voiceHint = ""
+            return
+        }
+        voiceError = ""
+        voiceHint = ""
+        voiceLoading = true
+        val engine = voiceRef.value ?: VoiceInput(ctx).also { voiceRef.value = it }
+        engine.start(
+            onStarted = {
+                voiceLoading = false
+                voiceListening = true
+                voiceHint = "Слушаю…"
+            },
+            onPartial = { p -> voiceHint = "Слушаю: $p" },
+            onResult = { text ->
+                voiceLoading = false
+                voiceListening = false
+                voiceHint = ""
+                handleVoiceText(text)
+            },
+            onError = { msg ->
+                voiceLoading = false
+                voiceListening = false
+                voiceHint = ""
+                voiceError = msg
+            }
+        )
+    }
+
+    val micPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startVoice() else voiceError = "Нужно разрешение на микрофон."
+    }
+
     val active = state.playback == PlaybackStatus.PLAYING ||
         state.playback == PlaybackStatus.PAUSED ||
         state.playback == PlaybackStatus.STOPPED
-    val error = searchError.ifBlank { state.error.ifBlank { localError } }
+    val error = searchError.ifBlank { state.error.ifBlank { localError.ifBlank { voiceError } } }
 
     Box(modifier = Modifier.fillMaxSize()) {
         LimpaqBackground(modifier = Modifier.fillMaxSize())
@@ -548,6 +675,7 @@ private fun MainScreen() {
                             onValueChange = {
                                 query = it
                                 searchError = ""
+                                voiceError = ""
                                 if (state.error.isNotBlank()) CastState.update { s -> s.copy(error = "") }
                             },
                             modifier = Modifier.fillMaxWidth(),
@@ -565,48 +693,111 @@ private fun MainScreen() {
                             )
                         )
                         val canSearch = !searchBusy && !state.busy
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(60.dp)
-                                .alpha(if (canSearch) 1f else 0.6f)
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(
-                                    Brush.horizontalGradient(
-                                        listOf(Color(0xFF1F5EFF), Color(0xFF6B4BFF))
-                                    )
-                                )
-                                .clickable(enabled = canSearch) { runSearch() },
-                            contentAlignment = Alignment.Center
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (searchBusy) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(22.dp))
-                                    Spacer(Modifier.width(12.dp))
-                                    Text("Ищу…", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                                }
-                            } else {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Canvas(modifier = Modifier.size(21.dp)) {
-                                        val sw = 2.4.dp.toPx()
-                                        drawCircle(
-                                            color = Color.White,
-                                            radius = size.minDimension * 0.31f,
-                                            center = Offset(size.width * 0.43f, size.height * 0.43f),
-                                            style = Stroke(width = sw)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(60.dp)
+                                    .alpha(if (canSearch) 1f else 0.6f)
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            listOf(Color(0xFF1F5EFF), Color(0xFF6B4BFF))
                                         )
-                                        drawLine(
-                                            color = Color.White,
-                                            start = Offset(size.width * 0.66f, size.height * 0.66f),
-                                            end = Offset(size.width * 0.88f, size.height * 0.88f),
-                                            strokeWidth = sw,
-                                            cap = StrokeCap.Round
-                                        )
+                                    )
+                                    .clickable(enabled = canSearch) { runSearch() },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (searchBusy) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(22.dp))
+                                        Spacer(Modifier.width(12.dp))
+                                        Text("Ищу…", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Color.White)
                                     }
-                                    Spacer(Modifier.width(10.dp))
-                                    Text("Найти фильм", fontSize = 19.sp, fontWeight = FontWeight.ExtraBold, color = Color.White, maxLines = 1)
+                                } else {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Canvas(modifier = Modifier.size(21.dp)) {
+                                            val sw = 2.4.dp.toPx()
+                                            drawCircle(
+                                                color = Color.White,
+                                                radius = size.minDimension * 0.31f,
+                                                center = Offset(size.width * 0.43f, size.height * 0.43f),
+                                                style = Stroke(width = sw)
+                                            )
+                                            drawLine(
+                                                color = Color.White,
+                                                start = Offset(size.width * 0.66f, size.height * 0.66f),
+                                                end = Offset(size.width * 0.88f, size.height * 0.88f),
+                                                strokeWidth = sw,
+                                                cap = StrokeCap.Round
+                                            )
+                                        }
+                                        Spacer(Modifier.width(10.dp))
+                                        Text("Найти фильм", fontSize = 19.sp, fontWeight = FontWeight.ExtraBold, color = Color.White, maxLines = 1)
+                                    }
                                 }
                             }
+                            val micBusy = voiceLoading || voiceListening
+                            Box(
+                                modifier = Modifier
+                                    .size(60.dp)
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .then(
+                                        if (voiceListening) Modifier.background(Color(0xFFE04545))
+                                        else Modifier.background(Brush.horizontalGradient(listOf(Color(0xFF00A88F), Color(0xFF0077C8))))
+                                    )
+                                    .clickable(enabled = !searchBusy && !state.busy) {
+                                        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+                                            PackageManager.PERMISSION_GRANTED
+                                        ) startVoice()
+                                        else micPerm.launch(Manifest.permission.RECORD_AUDIO)
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (voiceLoading) {
+                                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
+                                } else {
+                                    Canvas(modifier = Modifier.size(26.dp)) {
+                                        val w = size.width
+                                        val h = size.height
+                                        val sw = 2.4.dp.toPx()
+                                        // microphone body
+                                        drawRoundRect(
+                                            color = Color.White,
+                                            topLeft = Offset(w * 0.36f, h * 0.08f),
+                                            size = androidx.compose.ui.geometry.Size(w * 0.28f, h * 0.48f),
+                                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(w * 0.14f),
+                                            style = Stroke(width = sw)
+                                        )
+                                        // arc
+                                        drawArc(
+                                            color = Color.White,
+                                            startAngle = 0f,
+                                            sweepAngle = 180f,
+                                            useCenter = false,
+                                            topLeft = Offset(w * 0.24f, h * 0.26f),
+                                            size = androidx.compose.ui.geometry.Size(w * 0.52f, h * 0.48f),
+                                            style = Stroke(width = sw, cap = StrokeCap.Round)
+                                        )
+                                        // stand
+                                        drawLine(Color.White, Offset(w * 0.5f, h * 0.74f), Offset(w * 0.5f, h * 0.92f), strokeWidth = sw, cap = StrokeCap.Round)
+                                        drawLine(Color.White, Offset(w * 0.36f, h * 0.92f), Offset(w * 0.64f, h * 0.92f), strokeWidth = sw, cap = StrokeCap.Round)
+                                    }
+                                }
+                            }
+                        }
+                        if (voiceLoading || voiceListening || voiceHint.isNotBlank()) {
+                            Text(
+                                if (voiceLoading) "Загружаю голосовой ввод…"
+                                else if (voiceListening) (voiceHint.ifBlank { "Слушаю…" })
+                                else voiceHint,
+                                fontSize = 14.sp, color = if (voiceListening) Primary else TextMuted,
+                                modifier = Modifier.fillMaxWidth()
+                            )
                         }
                     }
                 }

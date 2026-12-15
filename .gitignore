@@ -6,3 +6,6 @@ local.properties
 *.iml
 ui-preview.html
 *.log
+
+app/src/main/assets/model-ru/
+app/src/main/assets/vosk-model.zip
