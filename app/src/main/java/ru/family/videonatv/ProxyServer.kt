@@ -44,17 +44,22 @@ class ProxyServer(
     fun start() {
         if (running) return
         val ss = ServerSocket()
-        ss.reuseAddress = true
-        ss.bind(InetSocketAddress("0.0.0.0", port))
+        try {
+            ss.reuseAddress = true
+            ss.bind(InetSocketAddress("0.0.0.0", port))
+        } catch (e: Exception) {
+            try { ss.close() } catch (_: Exception) {}
+            throw e
+        }
         serverSocket = ss
         running = true
         thread(name = "ProxyAccept", isDaemon = true) {
-            while (running) {
+            while (running && !ss.isClosed) {
                 try {
                     val client = ss.accept()
                     thread(name = "ProxyClient", isDaemon = true) { handleClient(client) }
                 } catch (_: Exception) {
-                    if (!running) break
+                    if (!running || ss.isClosed) break
                 }
             }
         }

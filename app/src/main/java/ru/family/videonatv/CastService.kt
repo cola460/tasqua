@@ -16,7 +16,11 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,7 +58,16 @@ class CastService : Service() {
     @Volatile private var idleSinceMs: Long = 0L
     @Volatile private var pausedSinceMs: Long = 0L
     @Volatile private var lastSaveAt: Long = 0L
+    @Volatile private var userPauseAtMs: Long = 0L
     private var currentPath: String = "/video.mp4"
+    private val probeClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(2000, TimeUnit.MILLISECONDS)
+            .readTimeout(2000, TimeUnit.MILLISECONDS)
+            .callTimeout(3000, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
     private var monitorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -326,32 +339,110 @@ class CastService : Service() {
     private fun startMonitor() {
         monitorJob?.cancel()
         monitorJob = scope.launch {
+            var lastPosSec = -1
+            var unchangedPolls = 0
+            var stateFailures = 0
+            var prevState = ""
             while (isActive && proxy != null) {
-                delay(7000)
+                delay(4000)
+                if (proxy == null) break
                 try {
-                    val dev = currentTv ?: TvController.discover(applicationContext, 1500, allowScan = false) ?: continue
-                    var st = TvController.getState(dev.controlUrl)
-                    if (st.state == "STOPPED" || st.state == "NO_MEDIA_PRESENT" || st.state == "NO_MEDIA") {
-                        val fresh = runCatching { TvController.discover(applicationContext, 1200, allowScan = false) }.getOrNull()
-                        if (fresh != null && fresh.controlUrl != dev.controlUrl) {
-                            currentTv = fresh
-                            st = TvController.getState(fresh.controlUrl)
-                        }
+                    if (idleSinceMs != 0L && System.currentTimeMillis() - idleSinceMs >= 15 * 60 * 1000L) {
+                        terminateIdle()
+                        return@launch
                     }
                     val cur = CastState.state.value
                     if (cur.busy) continue
+                    val dev = currentTv ?: runCatching {
+                        TvController.discover(applicationContext, 1500, allowScan = false)
+                    }.getOrNull()?.also { currentTv = it }
+                    if (dev == null) {
+                        stateFailures++
+                        if (stateFailures >= 2 && cur.playback == PlaybackStatus.PLAYING) {
+                            val resumePos = pickResumePos(CastState.state.value.position)
+                            val ok = reconnectAfterLoss(null, resumePos)
+                            if (!isActive || proxy == null) break
+                            if (ok) {
+                                stateFailures = 0; lastPosSec = -1; unchangedPolls = 0; prevState = ""
+                                continue
+                            }
+                            markReconnectFailed(resumePos)
+                            prevState = ""
+                        }
+                        continue
+                    }
+                    var tv = dev
+                    var st: TvPlayback? = try {
+                        TvController.getState(tv.controlUrl)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (st == null) {
+                        stateFailures++
+                        if (stateFailures >= 2) {
+                            val fresh = runCatching {
+                                TvController.discover(applicationContext, 1500, allowScan = false)
+                            }.getOrNull()
+                            if (fresh != null) {
+                                tv = fresh
+                                currentTv = fresh
+                                st = runCatching { TvController.getState(fresh.controlUrl) }.getOrNull()
+                            }
+                        }
+                        if (st == null) {
+                            if (stateFailures >= 2 && CastState.state.value.playback == PlaybackStatus.PLAYING) {
+                                val resumePos = pickResumePos(CastState.state.value.position)
+                                val ok = reconnectAfterLoss(tv, resumePos)
+                                if (!isActive || proxy == null) break
+                                if (ok) {
+                                    stateFailures = 0; lastPosSec = -1; unchangedPolls = 0; prevState = ""
+                                    continue
+                                }
+                                markReconnectFailed(resumePos)
+                                prevState = ""
+                            }
+                            continue
+                        }
+                    }
+                    stateFailures = 0
+                    if (CastState.state.value.busy) continue
                     when (st.state) {
                         "PLAYING" -> {
                             idleSinceMs = 0L
                             pausedSinceMs = 0L
                             if (wakeLock == null) acquireLocks()
                             saveProgress(st.position, st.duration)
+                            val valid = validPos(st.position)
+                            val posSec = if (valid) TvController.timeToSeconds(st.position) else -1
+                            if (valid) {
+                                if (posSec == lastPosSec) unchangedPolls++ else {
+                                    lastPosSec = posSec
+                                    unchangedPolls = 0
+                                }
+                            } else {
+                                unchangedPolls = 0
+                            }
                             CastState.update {
                                 it.copy(
                                     playback = PlaybackStatus.PLAYING, position = st.position,
                                     duration = if (st.duration != "0:00:00" && st.duration != "?") st.duration else it.duration,
                                     info = ""
                                 )
+                            }
+                            prevState = st.state
+                            val networkLost = !isNetworkAvailable()
+                            if (unchangedPolls >= 2 || networkLost) {
+                                if (networkLost) Diagnostics.log("network lost while playing; reconnect")
+                                else Diagnostics.log("playback stalled at ${st.position}; reconnect")
+                                val resumePos = pickResumePos(st.position)
+                                val ok = reconnectAfterLoss(tv, resumePos)
+                                if (!isActive || proxy == null) break
+                                if (ok) {
+                                    lastPosSec = -1; unchangedPolls = 0; prevState = ""
+                                    continue
+                                }
+                                markReconnectFailed(resumePos)
+                                lastPosSec = -1; unchangedPolls = 0; prevState = ""
                             }
                         }
                         "PAUSED_PLAYBACK" -> {
@@ -360,14 +451,29 @@ class CastService : Service() {
                             if (pausedSinceMs == 0L) pausedSinceMs = now
                             if (now - pausedSinceMs > 60_000L) releaseLocks()
                             saveProgress(st.position, st.duration, force = true)
+                            val unexpectedPause = prevState == "PLAYING" && !isNetworkAvailable() &&
+                                now - userPauseAtMs > 8000L
                             CastState.update {
                                 it.copy(playback = PlaybackStatus.PAUSED, position = st.position)
+                            }
+                            prevState = st.state
+                            if (unexpectedPause) {
+                                val resumePos = pickResumePos(st.position)
+                                val ok = reconnectAfterLoss(tv, resumePos)
+                                if (!isActive || proxy == null) break
+                                if (ok) {
+                                    lastPosSec = -1; unchangedPolls = 0; prevState = ""
+                                    continue
+                                }
+                                markReconnectFailed(resumePos)
+                                prevState = ""
                             }
                         }
                         "STOPPED", "NO_MEDIA_PRESENT", "NO_MEDIA" -> {
                             if (idleSinceMs == 0L) idleSinceMs = System.currentTimeMillis()
+                            lastPosSec = -1
+                            unchangedPolls = 0
                             if (isAtEnd(st.position, st.duration)) {
-                                val wasBusy = CastState.state.value.busy
                                 stopPlaybackInternal(sendTvStop = false, cancelMonitor = false)
                                 monitorJob = null
                                 CastState.update {
@@ -379,91 +485,329 @@ class CastService : Service() {
                                 stopForeground(STOP_FOREGROUND_REMOVE)
                                 stopSelf()
                                 break
-                            } else if (cur.playback != PlaybackStatus.STOPPED) {
-                                val resumePos = st.position.takeIf { it.isNotBlank() && it != "0:00:00" && it != "?" }
-                                    ?: prefs().getString("last_pos", "0:00:00") ?: "0:00:00"
-                                var reconnected = false
-                                val deadline = minOf(System.currentTimeMillis() + 10 * 60 * 1000L, idleSinceMs + 15 * 60 * 1000L)
-                                CastState.update { it.copy(reconnecting = true, info = "Связь пропала — переподключаюсь…") }
-                                ensureForeground("Переподключение…", stopped = true)
-                                var attempts = 0
-                                while (isActive && System.currentTimeMillis() < deadline && proxy != null) {
-                                    if (isNetworkAvailable()) {
-                                        attempts++
-                                        if (attempts % 3 == 1 && attempts > 1) {
-                                            runCatching { refreshRemoteAndProxy() }
-                                        }
-                                        try {
-                                            TvController.seek(dev.controlUrl, resumePos)
-                                            TvController.play(dev.controlUrl)
-                                            if (TvController.waitForPlaying(dev.controlUrl, 4)) { reconnected = true; break }
-                                        } catch (_: Exception) {}
-                                        val rem = currentRemote
-                                        val uri = currentUri
-                                        if (rem != null && uri != null) {
-                                            try {
-                                                TvController.setUriOnly(dev.controlUrl, uri, rem.title, totalSize)
-                                                runCatching { TvController.seek(dev.controlUrl, resumePos) }
-                                                Thread.sleep(250)
-                                                TvController.play(dev.controlUrl)
-                                                if (TvController.waitForPlaying(dev.controlUrl, 7)) { reconnected = true; break }
-                                            } catch (_: Exception) {}
-                                        }
-                                    }
-                                    delay(3000)
-                                }
-                                if (reconnected) {
-                                    idleSinceMs = 0L
-                                    pausedSinceMs = 0L
-                                    if (wakeLock == null) acquireLocks()
-                                    Diagnostics.log("reconnected at $resumePos")
-                                    CastState.update {
-                                        it.copy(
-                                            playback = PlaybackStatus.PLAYING, position = resumePos,
-                                            info = "", error = "", reconnecting = false
-                                        )
-                                    }
-                                    val t = currentRemote?.title ?: CastState.state.value.title
-                                    ensureForeground("Идёт показ: ${t.take(45)}", playing = true)
+                            } else if (CastState.state.value.playback != PlaybackStatus.STOPPED) {
+                                val resumePos = pickResumePos(st.position)
+                                val ok = reconnectAfterLoss(tv, resumePos)
+                                if (!isActive || proxy == null) break
+                                if (ok) {
+                                    prevState = ""
                                     continue
                                 }
-                                Diagnostics.log("reconnect timeout")
-                                CastState.update {
-                                    it.copy(
-                                        playback = PlaybackStatus.STOPPED, position = st.position,
-                                        reconnecting = false,
-                                        info = "Показ прервался. Нажмите «Продолжить»."
-                                    )
-                                }
-                                ensureForeground("Показ прервался", stopped = true)
+                                markReconnectFailed(resumePos)
                             }
+                            prevState = st.state
                         }
+                        else -> prevState = st.state
                     }
-                    if (idleSinceMs != 0L && System.currentTimeMillis() - idleSinceMs >= 15 * 60 * 1000L) {
-                        terminateIdle()
-                        return@launch
-                    }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {
                 }
             }
         }
     }
 
-    private fun refreshRemoteAndProxy(): Boolean {
+    private fun closeForReconnect(reason: String, resumePos: String) {
+        Diagnostics.log("reconnect timeout ($reason)")
+        val pos = if (validPos(resumePos)) resumePos else CastState.state.value.position.ifBlank { "0:00:00" }
+        CastState.update {
+            it.copy(
+                playback = PlaybackStatus.STOPPED, position = pos,
+                reconnecting = false, info = "Показ прервался. Нажмите «Продолжить»."
+            )
+        }
+        ensureForeground("Показ прервался", stopped = true)
+    }
+
+    private fun markReconnectFailed(resumePos: String) = closeForReconnect("timeout", resumePos)
+
+    private suspend fun reconnectAfterLoss(initialDev: TvDevice?, initialResumePos: String): Boolean {
+        val startNow = System.currentTimeMillis()
+        if (idleSinceMs == 0L) idleSinceMs = startNow
+        val deadline = minOf(startNow + 10 * 60 * 1000L, idleSinceMs + 15 * 60 * 1000L)
+        var resumePos = pickResumePos(initialResumePos)
+        var resumeSec = TvController.timeToSeconds(resumePos)
+        var dev = initialDev ?: currentTv
+        if (dev != null) currentTv = dev
+        var lastDiscoveryAt = 0L
+        var lastRefreshAt = 0L
+        var refreshRetryAt = 0L
+        var needRefresh = true
+        var showingOffline = false
+        var naturalChecked = false
+        var attempts = 0
+
+        fun alive(): Boolean = monitorJob?.isActive == true && proxy != null
+
+        val offlineAtStart = !isNetworkAvailable()
+        CastState.update {
+            it.copy(
+                reconnecting = true,
+                info = if (offlineAtStart) "Нет интернета — жду сеть…" else "Связь пропала — переподключаюсь…"
+            )
+        }
+        ensureForeground(if (offlineAtStart) "Нет интернета — жду сеть…" else "Переподключение…", stopped = true)
+
+        while (alive() && System.currentTimeMillis() < deadline) {
+            if (!isInternetReachable()) {
+                if (!showingOffline) {
+                    showingOffline = true
+                    Diagnostics.log("reconnect: no internet, waiting")
+                    CastState.update { it.copy(reconnecting = true, info = "Нет интернета — жду сеть…") }
+                    ensureForeground("Нет интернета — жду сеть…", stopped = true)
+                }
+                val tvNow = dev ?: currentTv
+                if (tvNow != null) {
+                    val stLocal = runCatching { TvController.getState(tvNow.controlUrl) }.getOrNull()
+                    if (stLocal != null && stLocal.state == "PLAYING" && validPos(stLocal.position)) {
+                        val pSec = TvController.timeToSeconds(stLocal.position)
+                        if (pSec >= resumeSec) {
+                            resumePos = stLocal.position
+                            resumeSec = pSec
+                        }
+                        saveProgress(stLocal.position, stLocal.duration)
+                        if (CastState.state.value.playback == PlaybackStatus.PLAYING) {
+                            CastState.update {
+                                it.copy(position = stLocal.position, reconnecting = true, info = "Нет интернета — жду сеть…")
+                            }
+                        }
+                    }
+                }
+                delay(2500)
+                continue
+            }
+            if (showingOffline) {
+                showingOffline = false
+                CastState.update { it.copy(reconnecting = true, info = "Связь восстановлена — переподключаюсь…") }
+                ensureForeground("Переподключение…", stopped = true)
+            }
+            if (!alive()) break
+
+            // Short blip: TV may still be playing from its buffer — do not reload unnecessarily.
+            if (!naturalChecked) {
+                val tvNow = dev ?: currentTv
+                if (tvNow != null) {
+                    val stNow = runCatching { TvController.getState(tvNow.controlUrl) }.getOrNull()
+                    if (stNow != null && stNow.state == "PLAYING" && validPos(stNow.position)) {
+                        naturalChecked = true
+                        val p1 = TvController.timeToSeconds(stNow.position)
+                        delay(1200)
+                        if (!alive()) break
+                        val st2 = runCatching { TvController.getState(tvNow.controlUrl) }.getOrNull()
+                        if (st2 != null && st2.state == "PLAYING" && validPos(st2.position)) {
+                            val p2 = TvController.timeToSeconds(st2.position)
+                            if (p2 > p1) {
+                                val pos = if (p2 >= resumeSec) st2.position else resumePos
+                                finishReconnectSuccess(pos)
+                                Diagnostics.log("reconnect: TV kept playing, recovered at $pos")
+                                return true
+                            }
+                        }
+                    } else if (stNow != null) {
+                        naturalChecked = true
+                    }
+                }
+            }
+            if (!alive()) break
+
+            val now = System.currentTimeMillis()
+            if (dev == null || now - lastDiscoveryAt >= 15000L) {
+                lastDiscoveryAt = now
+                val found = runCatching {
+                    TvController.discover(applicationContext, 1500, allowScan = false)
+                }.getOrNull()
+                if (found != null) {
+                    dev = found
+                    currentTv = found
+                } else if (dev == null) {
+                    delay(2000)
+                    continue
+                }
+            }
+            val tv = dev ?: continue
+
+            val nowR = System.currentTimeMillis()
+            val shouldRefresh = (!needRefresh && nowR - lastRefreshAt >= 90_000L) ||
+                (needRefresh && nowR >= refreshRetryAt)
+            if (shouldRefresh) {
+                val refreshed = refreshRemoteAndProxy()
+                if (refreshed) {
+                    needRefresh = false
+                    lastRefreshAt = System.currentTimeMillis()
+                } else {
+                    needRefresh = true
+                    refreshRetryAt = System.currentTimeMillis() + 4000L
+                    if (!isInternetReachable()) continue
+                }
+            }
+            if (!alive()) break
+
+            val rem = currentRemote
+            val ps = proxy
+            if (rem == null || ps == null || !ps.isRunning()) {
+                delay(2000)
+                continue
+            }
+            val preState = runCatching { TvController.getState(tv.controlUrl) }.getOrNull()
+            if (preState == null) {
+                lastDiscoveryAt = 0L
+                delay(2000)
+                continue
+            }
+            attempts++
+            val ip = localIpFor(tv.ip)
+            val uri = "http://$ip:$PROXY_PORT$currentPath"
+            currentUri = uri
+            val seekTarget = if (resumeSec > 0) resumePos else null
+
+            var ok = false
+            val needsReload = preState.state == "PLAYING" ||
+                preState.state == "NO_MEDIA_PRESENT" || preState.state == "NO_MEDIA"
+            if (!needsReload) {
+                try {
+                    if (seekTarget != null) TvController.seek(tv.controlUrl, seekTarget)
+                    TvController.play(tv.controlUrl)
+                } catch (_: Exception) {
+                }
+                ok = awaitPlaying(tv.controlUrl, 6000)
+            }
+            if (!ok && alive()) {
+                try {
+                    TvController.setUriOnly(tv.controlUrl, uri, rem.title, totalSize)
+                    if (seekTarget != null) runCatching { TvController.seek(tv.controlUrl, seekTarget) }
+                    delay(300)
+                    TvController.play(tv.controlUrl)
+                } catch (_: Exception) {
+                }
+                ok = awaitPlaying(tv.controlUrl, 12000)
+            }
+            if (!alive()) break
+            if (ok) {
+                finishReconnectSuccess(resumePos)
+                return true
+            }
+            Diagnostics.log("reconnect attempt $attempts failed (state=${preState.state})")
+            delay(2500)
+        }
+        return false
+    }
+
+    private suspend fun awaitPlaying(ctrl: String, timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var basePos = -1
+        var baseAt = 0L
+        while (System.currentTimeMillis() < deadline) {
+            delay(1000)
+            if (monitorJob?.isActive != true || proxy == null) return false
+            val st = runCatching { TvController.getState(ctrl) }.getOrNull() ?: continue
+            when (st.state) {
+                "PLAYING" -> {
+                    val p = if (validPos(st.position)) TvController.timeToSeconds(st.position) else -1
+                    if (basePos < 0) {
+                        basePos = p
+                        baseAt = System.currentTimeMillis()
+                    } else if (p > basePos) {
+                        return true
+                    }
+                    if (basePos >= 0 && System.currentTimeMillis() - baseAt >= 6000L) return false
+                }
+                "PAUSED_PLAYBACK" -> runCatching { TvController.play(ctrl) }
+                else -> {
+                    basePos = -1
+                    baseAt = 0L
+                }
+            }
+        }
+        return false
+    }
+
+    private fun finishReconnectSuccess(resumePos: String) {
+        idleSinceMs = 0L
+        pausedSinceMs = 0L
+        if (wakeLock == null) acquireLocks()
+        val pos = if (validPos(resumePos)) resumePos else CastState.state.value.position.ifBlank { "0:00:00" }
+        CastState.update {
+            it.copy(
+                playback = PlaybackStatus.PLAYING, position = pos,
+                info = "", error = "", reconnecting = false
+            )
+        }
+        val t = currentRemote?.title ?: CastState.state.value.title
+        ensureForeground("Идёт показ: ${t.take(45)}", playing = true)
+        Diagnostics.log("reconnected at $pos")
+    }
+
+    private fun validPos(s: String?): Boolean {
+        if (s.isNullOrBlank() || s == "?") return false
+        val t = s.trim()
+        return t.contains(":") && t.any { it.isDigit() }
+    }
+
+    private fun pickResumePos(primary: String?): String {
+        val list = ArrayList<String>()
+        if (validPos(primary)) list.add(primary!!)
+        val curPos = CastState.state.value.position
+        if (validPos(curPos)) list.add(curPos)
+        val p = prefs()
+        val vid = currentVideoId
+        if (vid != null && p.getString("last_video_id", "") == vid) {
+            val saved = p.getString("last_pos", null)
+            if (validPos(saved)) list.add(saved!!)
+        }
+        var best = "0:00:00"
+        var bestSec = -1
+        for (c in list) {
+            val sec = TvController.timeToSeconds(c)
+            if (sec > bestSec) {
+                best = c
+                bestSec = sec
+            }
+        }
+        return best
+    }
+
+    private suspend fun refreshRemoteAndProxy(): Boolean {
         return try {
             val vid = currentVideoId ?: return false
             val tv = currentTv ?: return false
             Diagnostics.log("refreshing VK url for $vid")
             val rem = VkResolver.resolve(vid)
-            try { proxy?.stop() } catch (_: Exception) {}
+            if (proxy == null) return false
             val ps = ProxyServer(rem.url, rem.headers, path = currentPath, allowedIp = tv.ip)
             ps.probe()
-            ps.start()
+            if (proxy == null) return false
+            val old = proxy
+            try { old?.stop() } catch (_: Exception) {}
+            var started = false
+            var lastErr: Exception? = null
+            for (i in 0 until 4) {
+                try {
+                    ps.start()
+                    if (ps.isRunning()) {
+                        started = true
+                        break
+                    }
+                } catch (e: Exception) {
+                    lastErr = e
+                }
+                delay(200)
+            }
+            if (!started) {
+                runCatching { old?.start() }
+                Diagnostics.log("proxy refresh failed: start: ${lastErr?.message}")
+                return false
+            }
+            if (proxy == null) {
+                try { ps.stop() } catch (_: Exception) {}
+                return false
+            }
             proxy = ps
             currentRemote = rem
             totalSize = ps.totalSize
             Diagnostics.log("proxy refreshed, size=${ps.totalSize}")
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Diagnostics.log("proxy refresh failed: ${e.message}")
             false
@@ -490,6 +834,7 @@ class CastService : Service() {
             currentTv = tv
             TvController.pause(tv.controlUrl)
             val now = System.currentTimeMillis()
+            userPauseAtMs = now
             if (idleSinceMs == 0L) idleSinceMs = now
             pausedSinceMs = now
             CastState.update { it.copy(playback = PlaybackStatus.PAUSED, error = "", info = "") }
@@ -504,13 +849,19 @@ class CastService : Service() {
 
     private suspend fun handleResume() {
         try {
+            if (proxy == null || currentRemote == null || currentUri == null) {
+                throw UserException("Сначала включите видео кнопкой «Включить на телевизоре».")
+            }
+            if (isNetworkAvailable()) runCatching { refreshRemoteAndProxy() }
             val ps = proxy ?: throw UserException("Сначала включите видео кнопкой «Включить на телевизоре».")
             val remote = currentRemote ?: throw UserException("Сначала включите видео кнопкой «Включить на телевизоре».")
-            val uri = currentUri ?: throw UserException("Сначала включите видео кнопкой «Включить на телевизоре».")
             if (!ps.isRunning()) throw UserException("Трансляция остановлена. Включите видео заново.")
             val tv = runCatching { TvController.discover(applicationContext, 1800) }.getOrNull() ?: currentTv
                 ?: throw UserException("Телевизор не найден.")
             currentTv = tv
+            val freshUri = "http://${localIpFor(tv.ip)}:$PROXY_PORT$currentPath"
+            currentUri = freshUri
+            val uri = freshUri
             val st = TvController.getState(tv.controlUrl)
             val fallbackPos = prefs().getString("last_pos", "0:00:00") ?: "0:00:00"
             val posToUse = st.position.takeIf { it.isNotBlank() && it != "0:00:00" && it != "?" } ?: fallbackPos
@@ -611,6 +962,16 @@ class CastService : Service() {
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         } catch (_: Exception) {
             true
+        }
+    }
+
+    private fun isInternetReachable(): Boolean {
+        if (!isNetworkAvailable()) return false
+        return try {
+            val req = Request.Builder().url("https://vk.com/favicon.ico").head().build()
+            probeClient.newCall(req).execute().use { true }
+        } catch (_: Exception) {
+            false
         }
     }
 

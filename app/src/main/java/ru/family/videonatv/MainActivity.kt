@@ -1522,7 +1522,7 @@ private fun PlaybackCard(
                 }
             }
             if (state.reconnecting) {
-                Text("Связь пропала — переподключаюсь…", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Warn)
+                Text(state.info.ifBlank { "Связь пропала — переподключаюсь…" }, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Warn)
             } else {
                 Text(statusText, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = statusColor)
             }
