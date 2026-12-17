@@ -1,49 +1,39 @@
 # Tasqua
 
-**Tasqua** — приложение для Android. Пишешь или говоришь название фильма — оно находит его и включает на телевизоре. Телефон при этом работает пультом.
+Android app that finds videos on VK and plays them on your TV. Your phone becomes the remote.
 
-## Что умеет
+## Features
 
-- Ищет фильмы по названию (VK Видео) или голосом офлайн (Vosk): «Включи Социальную сеть».
-- Показывает видео на телевизоре по Wi-Fi (DLNA), продолжает с места остановки.
-- Автопереподключение до 10 минут: ловит потерю сети и замирание кадра, ждёт интернет, обновляет ссылку VK и перезапускает прокси.
-- Промотка: таймлайн-слайдер и кнопки −10 с / +10 с.
-- Громкость, звук и питание на одном экране; питание по ИК, резерв по Wi-Fi.
-- Недавние фильмы и избранное.
-- Тёмная/светлая/системная тема, фон Aurora.
-- Работает в фоне, сам останавливается после 15 минут простоя.
-- Кэш обложек, экономия батареи, защищённый локальный прокси.
-- Экран диагностики и онбординг при первом запуске.
+- Search VK videos by text or offline voice (Russian).
+- Play on a DLNA TV over Wi-Fi and resume from the last position.
+- Reconnect automatically when the connection drops.
+- Seek with the slider or ±10 sec buttons.
+- Volume, mute, and TV power (IR or Wi-Fi).
+- History, favorites, and dark/light theme.
 
-## Иконки
+## Screenshots
 
-Варианты с таксой в стиле CarbSnap: `docs/icons/preview.html` (в приложении выбрана вариант 2 — Hot-Dog Dachshund).
-
-## Скриншоты
-
-| Поиск | Результаты |
+| Search | Results |
 |---|---|
-| ![Главный экран](docs/screenshots/main.jpg) | ![Результаты поиска](docs/screenshots/results.jpg) |
+| ![Search](docs/screenshots/main.jpg) | ![Results](docs/screenshots/results.jpg) |
 
-| Показ | Тёмная тема |
+| Playback | Dark theme |
 |---|---|
-| ![Идёт показ](docs/screenshots/playing.jpg) | ![Тёмная тема](docs/screenshots/dark.jpg) |
+| ![Playback](docs/screenshots/playing.jpg) | ![Dark theme](docs/screenshots/dark.jpg) |
 
-## Установка
+## Install
 
-1. Скачай APK из [последнего релиза](../../releases/latest).
-2. Разреши установку из неизвестных источников и установи.
-3. Подключи телефон и телевизор к одной Wi-Fi сети (или к хотспоту телефона).
-4. Введи название фильма → выбери результат → смотри.
+1. Download the APK from the [latest release](../../releases/latest).
+2. Allow installs from unknown sources and install it.
+3. Connect your phone and TV to the same Wi-Fi network.
+4. Search for a video and pick a result to start playback.
 
-## Сборка
+## Build
 
 ```bash
 ./gradlew assembleDebug
 ```
 
-APK появится в `app/build/outputs/apk/debug/app-debug.apk`.
+The APK is at `app/build/outputs/apk/debug/app-debug.apk`.
 
-**Требования:** Android 8.0+ (minSdk 26), JDK 17, Android SDK 35.
-
-Для сборки с голосовым вводом скачай модель Vosk `vosk-model-small-ru-0.22` и распакуй её содержимое в `app/src/main/assets/model-ru/` (рядом положи файл `uuid` с любой строкой).
+Requires Android 8.0+, JDK 17, and Android SDK 35. For voice search, extract `vosk-model-small-ru-0.22` into `app/src/main/assets/model-ru/` and add a `uuid` file with any text.
