@@ -1,16 +1,3 @@
-# Tasqua
-
-Android app that finds videos on VK and plays them on your TV. Your phone becomes the remote.
-
-## Features
-
-- Search VK videos by text or offline voice (Russian).
-- Play on a DLNA TV over Wi-Fi and resume from the last position.
-- Reconnect automatically when the connection drops.
-- Seek with the slider or ±10 sec buttons.
-- Volume, mute, and TV power (IR or Wi-Fi).
-- History, favorites, and dark/light theme.
-
 ## Screenshots
 
 | Search | Results |
