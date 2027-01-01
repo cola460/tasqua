@@ -29,6 +29,7 @@ except ImportError:
 
 APP = "Tasqua PC"
 DEFAULT_PORT = 8765
+DISCOVERY_PORT = 48765
 CACHE_DIR = Path.home() / ".cache" / "tasqua-pc"
 CONFIG_DIR = Path.home() / ".config" / "tasqua-pc"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -441,6 +442,38 @@ def build_remux(input_path, media, audio_idx, sub_idx, burn, out_file, srt_file)
     return out_file
 
 
+def start_discovery_responder(session):
+    def run_sock():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("0.0.0.0", DISCOVERY_PORT))
+            sock.settimeout(1.0)
+        except Exception:
+            sock.close()
+            return
+        while not session.exit_requested:
+            try:
+                data, addr = sock.recvfrom(2048)
+                if b"TASQUA_PC_DISCOVER" in data:
+                    payload = json.dumps({
+                        "name": APP,
+                        "port": session.port,
+                        "key": session.key,
+                        "title": session.title,
+                    }, ensure_ascii=False).encode("utf-8")
+                    sock.sendto(payload, addr)
+            except socket.timeout:
+                continue
+            except Exception:
+                time.sleep(0.2)
+        try:
+            sock.close()
+        except Exception:
+            pass
+    threading.Thread(target=run_sock, daemon=True).start()
+
+
 # ---------------- HTTP server + session + web remote ----------------
 
 class Session:
@@ -494,15 +527,15 @@ class Session:
             code, text = tv_set_uri(self.tv, self.video_url, self.title, self.mime, os.path.getsize(self.file_path), self.sub_url)
             if code >= 400:
                 raise RuntimeError(f"ТВ отклонил видео (код {code}): {text[:200]}")
+            code, text = tv_play(self.tv)
+            if code >= 400:
+                raise RuntimeError(f"ТВ не запустил воспроизведение (код {code})")
             if seek_to:
-                time.sleep(0.3)
+                time.sleep(1.2)
                 try:
                     tv_seek(self.tv, seek_to)
                 except Exception:
                     pass
-            code, text = tv_play(self.tv)
-            if code >= 400:
-                raise RuntimeError(f"ТВ не запустил воспроизведение (код {code})")
             self.state = "PLAYING"
             if seek_to:
                 self.position = seek_to
@@ -766,8 +799,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(data)
             return
         if u.path in ("/", "/remote"):
-            if not query.get("key"):
-                self._send_text("Tasqua PC: откройте ссылку с ключом из терминала.", 403)
+            key = query.get("key", [""])[0]
+            if key != self.session.key:
+                self.send_response(302)
+                self.send_header("Location", f"/remote?key={self.session.key}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
                 return
             self._send_text(REMOTE_HTML, 200, "text/html; charset=utf-8")
             return
@@ -966,7 +1003,7 @@ def interactive_loop(session, server):
     log("Управление (вводите команду и Enter):")
     log("  p / пусто — пауза/продолжить, + / - — ±10 сек, s 12:34 — перемотка")
     log("  v 40 — громкость, m — без звука, i — статус, q — выход и стоп")
-    log(f"Пульт с телефона: {session.remote_url}")
+    log(f"Пульт на телефоне/ноуте: http://{pc_ip}:{port}/  (или {session.remote_url})")
     while True:
         try:
             cmd = input("> ").strip().lower()
@@ -1022,6 +1059,7 @@ def main():
     ap.add_argument("--no-zenity", action="store_true", help="не открывать диалог выбора файла")
     ap.add_argument("--gui", action="store_true", help="выбор файла/дорожек через диалоги и пульт в браузере")
     ap.add_argument("--no-browser", action="store_true", help="не открывать пульт в браузере")
+    ap.add_argument("--start-at", default=None, help="начать с позиции HH:MM:SS")
     args = ap.parse_args()
 
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
@@ -1126,16 +1164,18 @@ def main():
     httpd.daemon_threads = True
     srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     srv_thread.start()
+    start_discovery_responder(session)
     poll_thread = threading.Thread(target=session.poll_loop, daemon=True)
     poll_thread.start()
 
     log(f"Видео: {session.video_url}")
     if session.sub_idx is not None:
         log(f"Субтитры: {session.sub_url}")
-    log(f"Пульт с телефона: {session.remote_url}")
+    log(f"Пульт на телефоне/ноуте: http://{pc_ip}:{port}/  (или {session.remote_url})")
     log("Включаю на телевизоре…")
     try:
-        session.cast()
+        start_sec = parse_time(args.start_at) if args.start_at else 0
+        session.cast(seek_to=format_time(start_sec) if start_sec > 0 else None)
     except Exception as e:
         log("Не удалось включить:", e)
         session.active = False

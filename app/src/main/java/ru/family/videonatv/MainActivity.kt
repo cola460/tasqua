@@ -191,6 +191,8 @@ private fun MainScreen() {
     var showOnboarding by remember { mutableStateOf(!prefs.getBoolean("onboarding_done", false)) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var diagText by remember { mutableStateOf("") }
+    var pcDevice by remember { mutableStateOf<PcDevice?>(null) }
+    var pcInfo by remember { mutableStateOf<PcRemoteInfo?>(null) }
     var ttsEngine by remember { mutableStateOf<TextToSpeech?>(null) }
     DisposableEffect(Unit) {
         var t: TextToSpeech? = null
@@ -320,6 +322,55 @@ private fun MainScreen() {
                 val backoff = minOf(8000L * (1L shl (fails - 1).coerceAtMost(3)), 60000L)
                 delay(backoff)
             }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        var lastScan = 0L
+        while (true) {
+            if (!resumed) {
+                delay(1000)
+                continue
+            }
+            val dev = pcDevice
+            if (dev != null) {
+                val info = withContext(Dispatchers.IO) {
+                    runCatching { PcRemote.getState(dev) }.getOrNull()
+                }
+                if (info != null) {
+                    pcInfo = info
+                    delay(1200)
+                    continue
+                } else {
+                    pcInfo = null
+                    pcDevice = null
+                }
+            }
+            val now = System.currentTimeMillis()
+            if (now - lastScan >= 3500L) {
+                lastScan = now
+                val found = withContext(Dispatchers.IO) {
+                    runCatching { PcRemote.discover(ctx, 1400) }.getOrNull()
+                }
+                if (found != null) {
+                    pcDevice = found
+                    val info = withContext(Dispatchers.IO) {
+                        runCatching { PcRemote.getState(found) }.getOrNull()
+                    }
+                    if (info != null) pcInfo = info
+                }
+            }
+            delay(1500)
+        }
+    }
+
+    fun pcCommand(action: String, value: Any? = null) {
+        val dev = pcDevice ?: return
+        scope.launch {
+            val info = withContext(Dispatchers.IO) {
+                runCatching { PcRemote.command(dev, action, value) }.getOrNull()
+            }
+            if (info != null) pcInfo = info
         }
     }
 
@@ -803,6 +854,18 @@ private fun MainScreen() {
                     onResume = { resumeLast() },
                     onStop = { sendAction(CastService.ACTION_STOP) },
                     onSeek = { seconds -> sendSeek(seconds) }
+                )
+            }
+
+            val pc = pcInfo
+            if (pc != null && pc.title.isNotBlank() &&
+                (pc.state == "PLAYING" || pc.state == "PAUSED_PLAYBACK" || pc.state == "TRANSITIONING")
+            ) {
+                PcPlaybackCard(
+                    info = pc,
+                    onTogglePause = { pcCommand("toggle_pause") },
+                    onSeek = { seconds -> pcCommand("seek", seconds) },
+                    onStop = { pcCommand("stop") }
                 )
             }
 
@@ -1595,6 +1658,133 @@ private fun PlaybackCard(
                     contentPadding = PaddingValues(horizontal = 6.dp)
                 ) {
                     Text("Остановить", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Err, maxLines = 1, softWrap = false)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PcPlaybackCard(
+    info: PcRemoteInfo,
+    onTogglePause: () -> Unit,
+    onSeek: (Int) -> Unit,
+    onStop: () -> Unit
+) {
+    var seekDrag by remember { mutableStateOf<Float?>(null) }
+    val posSec = info.positionSec
+    val durSec = info.duration
+    val playing = info.state == "PLAYING"
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = CardBg),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Tasqua PC",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Primary,
+                    modifier = Modifier.weight(1f)
+                )
+                if (info.tvName.isNotBlank()) {
+                    Text(info.tvName, fontSize = 12.sp, color = TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            Text(
+                info.title,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                color = TextDark,
+                lineHeight = 22.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            val statusText = when (info.state) {
+                "PLAYING" -> "Идёт показ с компьютера"
+                "PAUSED_PLAYBACK" -> "Пауза"
+                "TRANSITIONING" -> "Загрузка…"
+                else -> info.state
+            }
+            Text(
+                statusText,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (playing) Success else Warn
+            )
+            val trackLine = buildString {
+                if (info.audioLabel.isNotBlank()) append("Озвучка: ").append(info.audioLabel)
+                if (info.subtitleIndex > 0 && info.subtitleLabel.isNotBlank()) {
+                    if (isNotEmpty()) append(" · ")
+                    append("Субтитры: ").append(info.subtitleLabel)
+                } else if (isNotEmpty()) {
+                    append(" · без субтитров")
+                }
+            }
+            if (trackLine.isNotBlank()) {
+                Text(trackLine, fontSize = 12.5.sp, color = TextMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            val shownSec = (seekDrag ?: posSec.toFloat()).roundToInt().coerceAtLeast(0)
+            val shownStr = String.format(Locale.US, "%d:%02d:%02d", shownSec / 3600, (shownSec % 3600) / 60, shownSec % 60)
+            val durStr = String.format(Locale.US, "%d:%02d:%02d", durSec / 3600, (durSec % 3600) / 60, durSec % 60)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (durSec > 0) "$shownStr / $durStr" else shownStr,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextDark,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = { onSeek((posSec - 10).coerceAtLeast(0)) },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                ) { Text("−10 с", fontSize = 13.sp, color = Primary, maxLines = 1) }
+                TextButton(
+                    onClick = { onSeek((posSec + 10).coerceAtMost(maxOf(0, durSec - 2))) },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                ) { Text("+10 с", fontSize = 13.sp, color = Primary, maxLines = 1) }
+            }
+            if (durSec > 2) {
+                Slider(
+                    value = (seekDrag ?: posSec.toFloat()).coerceIn(0f, durSec.toFloat()),
+                    onValueChange = { seekDrag = it },
+                    onValueChangeFinished = {
+                        val target = (seekDrag ?: posSec.toFloat()).roundToInt()
+                        seekDrag = null
+                        onSeek(target)
+                    },
+                    valueRange = 0f..durSec.toFloat(),
+                    modifier = Modifier.fillMaxWidth().height(30.dp),
+                    colors = SliderDefaults.colors(
+                        thumbColor = Primary,
+                        activeTrackColor = Primary,
+                        inactiveTrackColor = PrimarySoft
+                    )
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onTogglePause,
+                    modifier = Modifier.weight(1f).height(52.dp),
+                    shape = RoundedCornerShape(15.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Primary, contentColor = Color.White)
+                ) {
+                    Text(if (playing) "Пауза" else "Продолжить", fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onStop,
+                    modifier = Modifier.height(52.dp),
+                    shape = RoundedCornerShape(15.dp),
+                    contentPadding = PaddingValues(horizontal = 18.dp)
+                ) {
+                    Text("Стоп", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Err, maxLines = 1)
                 }
             }
         }
