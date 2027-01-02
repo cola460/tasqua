@@ -355,17 +355,24 @@ def extract_subtitle(path, sub_idx, out_srt):
         pass
 
 
-def cleanup_cache(keep_path):
+def cleanup_cache(keep_path, extra_keep=()):
     try:
+        keep = set()
+        for k in [keep_path] + list(extra_keep):
+            if k:
+                try:
+                    keep.add(Path(k).resolve())
+                except Exception:
+                    pass
         files = sorted(CACHE_DIR.glob("*"), key=lambda x: x.stat().st_mtime, reverse=True)
         total = sum(f.stat().st_size for f in files if f.is_file())
         free = shutil.disk_usage(CACHE_DIR).free
-        limit = 12 * 1024 ** 3
-        min_free = 6 * 1024 ** 3
+        limit = 14 * 1024 ** 3
+        min_free = 5 * 1024 ** 3
         for f in reversed(files):
             if total <= limit and free >= min_free:
                 break
-            if f.resolve() == Path(keep_path).resolve() or not f.is_file():
+            if f.resolve() in keep or not f.is_file():
                 continue
             try:
                 size = f.stat().st_size
@@ -378,7 +385,7 @@ def cleanup_cache(keep_path):
         pass
 
 
-def build_remux(input_path, media, audio_idx, sub_idx, burn, out_file, srt_file, progress_cb=None):
+def build_remux(input_path, media, audio_idx, sub_idx, burn, out_file, srt_file, progress_cb=None, keep_paths=()):
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     video = media["videos"][0]
     sub = media["subs"][sub_idx] if sub_idx is not None else None
@@ -392,7 +399,7 @@ def build_remux(input_path, media, audio_idx, sub_idx, burn, out_file, srt_file,
             progress_cb(100.0, "Файл уже подготовлен")
         return out_file
 
-    cleanup_cache(out_file)
+    cleanup_cache(out_file, keep_paths)
     tmp = out_file.with_suffix(".part.mkv")
     try:
         tmp.unlink()
@@ -608,11 +615,17 @@ class Session:
             self.started_at = time.time()
 
     def poll_loop(self):
+        last_vol = 0.0
         while self.active:
             try:
                 if self.tv:
                     st = tv_transport(self.tv)
                     pos, dur = tv_position(self.tv)
+                    vol, muted = None, None
+                    now = time.time()
+                    if now - last_vol >= 15:
+                        last_vol = now
+                        vol, muted = tv_volume(self.tv)
                     with self.lock:
                         if not self.active:
                             break
@@ -628,14 +641,12 @@ class Session:
                             dsec = parse_time(dur)
                             if dsec > 0:
                                 self.duration = max(self.duration, dsec)
-                        if int(time.time()) % 5 == 0:
-                            vol, muted = tv_volume(self.tv)
-                            if vol is not None:
-                                self.volume = vol
-                                self.muted = bool(muted)
+                        if vol is not None:
+                            self.volume = vol
+                            self.muted = bool(muted)
             except Exception:
                 pass
-            time.sleep(1.2)
+            time.sleep(2.0)
 
     def snapshot(self):
         with self.lock:
@@ -821,8 +832,13 @@ class AppController:
             with self.lock:
                 self.progress = 4.0
                 self.phase = "Готовлю поток…"
+                cur_sess = self.session
+            keep = []
+            if cur_sess is not None:
+                keep = [cur_sess.file_path, cur_sess.srt_path]
             build_remux(path, media, audio_idx, sub_idx, burn, out_file, srt_file,
-                        progress_cb=lambda p, ph: self._set_progress(4.0 + p * 0.86, ph))
+                        progress_cb=lambda p, ph: self._set_progress(4.0 + p * 0.86, ph),
+                        keep_paths=keep)
 
             with self.lock:
                 self.progress = 92.0
@@ -1340,6 +1356,7 @@ loadDir();poll();setInterval(poll,1000);
 class TasquaHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
 
     def __init__(self, addr, handler, controller):
         super().__init__(addr, handler)
@@ -1348,6 +1365,13 @@ class TasquaHTTPServer(http.server.ThreadingHTTPServer):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
 
     def log_message(self, fmt, *args):
         pass
